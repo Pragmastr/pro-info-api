@@ -1,0 +1,634 @@
+diff --git a/app.js b/app.js
+index c4950d7..c49f4f0 100644
+--- a/app.js
++++ b/app.js
+@@ -55,6 +55,136 @@ app.use(cors({
+     allowedHeaders: ['Content-Type', 'Authorization']
+ }));
+ 
++// =========================================================================
++// 🛡 БЕЗОПАСНОСТЬ №1: запрет браузерного кэша для всех API-ответов.
++// Раньше Express не отправлял Cache-Control, и браузеры по эвристике
++// кэшировали GET /api/article/:id и /api/posts. После правки или
++// удаления статьи посетитель мог ещё долго видеть устаревшую версию
++// («статья висит в кэше»). Теперь каждый запрос к API идёт честно в сеть,
++// а «мгновенность» обеспечивает только наш серверный кэш с принудительной
++// инвалидацией при изменениях данных.
++// =========================================================================
++app.use('/api', (req, res, next) => {
++    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
++    res.set('X-Content-Type-Options', 'nosniff');
++    next();
++});
++
++// =========================================================================
++// 🛡 БЕЗОПАСНОСТЬ №2: примитивный rate limiter (токен-ведро на IP).
++// Без него любой желающий мог долбить /api/publish, /api/comments,
++// /api/upload-image и auth-роуты хоть сотней запросов в секунду —
++// спам, раздутая база и разбудить-положить Render. Лимиты мягкие:
++// обычному пользователю их не заметить.
++// =========================================================================
++const rateBuckets = new Map();
++
++function rateLimit(bucketKey, max, windowMs) {
++    const now = Date.now();
++    let bucket = rateBuckets.get(bucketKey);
++    if (!bucket || now > bucket.resetAt) {
++        bucket = { count: 0, resetAt: now + windowMs };
++        rateBuckets.set(bucketKey, bucket);
++    }
++    // Не даём Map бесконечно расти: подчищаем протухшие ключи
++    if (rateBuckets.size > 10000) {
++        for (const [key, b] of rateBuckets) {
++            if (now > b.resetAt) rateBuckets.delete(key);
++        }
++    }
++    bucket.count++;
++    return bucket.count <= max;
++}
++
++function clientIp(req) {
++    const forwarded = req.headers['x-forwarded-for'];
++    if (forwarded) return String(forwarded).split(',')[0].trim();
++    return req.socket.remoteAddress || 'unknown';
++}
++
++// 🛡 БЕЗОПАСНОСТЬ №3: валидация и чистка входных данных.
++// Все запросы к Supabase идут через supabase-js (PostgREST, параметры
++// экранируются библиотекой), поэтому классические SQL-инъекции тут
++// невозможны. Но мы всё равно проверяем форматы id и длины полей —
++// это отсекает мусор, не даёт протухшим скриптам ломать логику и
++// экономит походы в базу.
++
++// Строгая проверка UUID (все id статей, пользователей, закладок)
++const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
++function isUuid(value) {
++    return typeof value === 'string' && UUID_RE.test(value);
++}
++
++// Комментарии в базе имеют числовые id
++const NUM_ID_RE = /^\d{1,18}$/;
++function isNumericId(value) {
++    return (typeof value === 'number' && Number.isInteger(value)) ||
++           (typeof value === 'string' && NUM_ID_RE.test(value));
++}
++
++// Вырезает ЛЮБЫЕ HTML-теги — для полей, которые обязаны быть чистым
++// текстом (заголовки, комменты, имена, никнеймы)
++function stripAllTags(value, maxLen = 300) {
++    if (typeof value !== 'string') return '';
++    const text = value
++        .replace(/<[^>]*>/g, ' ')        // сами теги
++        .replace(/ +/g, ' ')            // схлопываем пробелы
++        .trim();
++    return text.slice(0, maxLen);
++}
++
++// 🛡 БЕЗОПАСНОСТЬ №4: серверный санитайзер HTML статей (защита от XSS).
++// Тексты статей — нарочно HTML (rich-редактор: жирный, размеры, картинки),
++// поэтому мы не вырезаем всё, а убираем только опасное:
++//   • <script>, <style>, <iframe>, <object>, <embed> и пр. — целиком;
++//   • любые on*-обработчики (onerror, onclick...);
++//   • javascript:/vbscript: в href/src и посторонние data:-URL.
++// Валидные теги оформления (b, i, font, div, img, span...) остаются.
++function sanitizeArticleHtml(html, maxLen = 300000) {
++    if (typeof html !== 'string' || !html) return '';
++    let out = html;
++
++    out = out.replace(/<!--[\s\S]*?-->/g, '');                    // HTML-комментарии
++    out = out.replace(/<script[\s\S]*?<\/script\s*>/gi, '');     // скрипты целиком
++    out = out.replace(/<style[\s\S]*?<\/style\s*>/gi, '');       // стили целиком
++    out = out.replace(/<(iframe|object|embed|svg|math|form|textarea|button|select|input|meta|link|base|applet|audio|video|canvas|template|noscript|frame)\b[\s\S]*?<\/\1\s*>/gi, '');
++    out = out.replace(/<\/?\s*(script|iframe|object|embed|svg|math|form|textarea|button|select|input|meta|link|base|applet|audio|video|canvas|template|noscript|style|frame|frameset)\b[^>]*>/gi, '');
++
++    // Все on*="..." / on*='...' / on*=bare атрибуты — вон
++    out = out.replace(/\son\w+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
++
++    // Проверяем значения href/src/srcset: убиваем javascript:, vbscript:
++    // и data: (кроме data:image/...;base64 — их вставляет сам буфер обмена)
++    out = out.replace(/(\s(?:href|src|srcset)\s*=\s*)(["']?)([^"'>\s]+)\2/gi,
++        (match, prefix, quote, value) => {
++            const v = value.trim();
++            if (/^(javascript|vbscript)\s*:/i.test(v)) return `${prefix}${quote}#${quote}`;
++            if (/^data\s*:/i.test(v) && !/^data:image\/(png|jpe?g|gif|webp|bmp);base64,/i.test(v)) {
++                return `${prefix}${quote}#${quote}`;
++            }
++            return match;
++        });
++
++    return out.slice(0, maxLen);
++}
++
++// Картинки статьи: только http(s) или относительный путь от корня сайта
++function sanitizeImageUrl(value, fallback = '/img/staty/газета.png') {
++    if (typeof value !== 'string' || !value.trim()) return fallback;
++    const v = value.trim();
++    if (v.length > 2000) return fallback;
++    if (/^https?:\/\//i.test(v) || v.startsWith('/') ||
++        /^data:image\/(png|jpe?g|gif|webp|bmp);base64,/i.test(v)) {
++        return v;
++    }
++    return fallback;
++}
++
++// Никнеймы/имена: чистый текст без тегов
++function sanitizeName(value, maxLen = 60) {
++    return stripAllTags(value, maxLen);
++}
++
+ 
+ // 2. Ответ для главной страницы
+ app.get('/', (req, res) => {
+@@ -539,11 +669,11 @@ app.post('/api/get-email-by-username', async (req, res) => {
+ 
+ 
+ app.post('/api/delete-user', async (req, res) => {
+-  const { userId } = req.body;
++        const { userId } = req.body;
+ 
+-  if (!userId) {
+-    return res.status(400).json({ error: 'User ID is required' });
+-  }
++        if (!isUuid(userId)) {
++            return res.status(400).json({ error: 'User ID is required (UUID)' });
++        }
+ 
+   // 🔒 Безопасность: раньше роут принимал любой userId БЕЗ проверки,
+   // и удалить можно было чужой аккаунт. Теперь удалять можно ТОЛЬКО
+@@ -574,9 +704,25 @@ const fetch = require('node-fetch'); // Убедись, что у тебя ус
+ // 🔥 АБСОЛЮТНЫЙ НЕУЯЗВИМЫЙ ВАРИАНТ РОУТА ЗАГРУЗКИ ДЛЯ SERVER.JS (БЕЗ FORMDATA)
+ app.post('/api/upload-image', async (req, res) => {
+     try {
+-        const { imageBase64 } = req.body;
++        const { imageBase64 } = req.body || {};
+         if (!imageBase64) return res.status(400).json({ error: "No image content provided" });
+ 
++        // 🛡 Валидация: только чистая base64-строка и разумный размер
++        if (typeof imageBase64 !== 'string') {
++            return res.status(400).json({ error: "Некорректный формат данных" });
++        }
++        if (imageBase64.length > 8 * 1024 * 1024) {
++            return res.status(413).json({ error: "Картинка слишком большая (лимит ~6 МБ)" });
++        }
++        if (!/^[A-Za-z0-9+\/=\s]+$/.test(imageBase64.slice(0, 1000))) {
++            return res.status(400).json({ error: "Некорректный формат данных" });
++        }
++
++        // 🛡 Rate limit: 10 загрузок в минуту с одного IP — защиты от спама
++        if (!rateLimit(`upload:${clientIp(req)}`, 10, 60 * 1000)) {
++            return res.status(429).json({ error: "Слишком много загрузок, подождите минуту" });
++        }
++
+         const FREEIMAGE_API_KEY = '6d207e02198a847aa98d0a2a901485a5';
+ 
+         // ИСПОЛЬЗУЕМ КЛАССИЧЕСКИЙ СЕРВЕРНЫЙ КOНТУР URLSearchParams ДЛЯ СВЕРХНАДЕЖНОЙ ПЕРЕДАЧИ СТРОК С БАЗЫ
+@@ -618,15 +764,41 @@ app.get('/api/image-proxy', async (req, res) => {
+         const targetUrl = req.query.url;
+         if (!targetUrl) return res.status(400).send('No URL specified');
+ 
++        // 🛡 SSRF-ЩИТ: раньше прокси качал ЛЮБОЙ URL — можно было заставить
++        // наш сервер ходить по внутренним адресам (метаданные хостинга,
++        // внутренние сервисы). Теперь качаем картинки ТОЛЬКО с хостингов,
++        // на которые их загружает сам сайт (freeimage.host и его CDN iili.io).
++        const IMAGE_PROXY_HOSTS = ['freeimage.host', 'iili.io'];
++
++        let parsed;
++        try {
++            parsed = new URL(String(targetUrl));
++        } catch (e) {
++            return res.status(400).send('Bad URL');
++        }
++        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
++            return res.status(403).send('Protocol not allowed');
++        }
++        const host = parsed.hostname.toLowerCase();
++        const hostAllowed = IMAGE_PROXY_HOSTS.some(h => host === h || host.endsWith('.' + h));
++        if (!hostAllowed) return res.status(403).send('Host not allowed');
++
+         // Скачиваем бинарный поток картинки сервером Рендера из-за рубежа
+-        const response = await fetch(targetUrl);
++        // (с таймаутом, чтобы прокси не зависал на мёртвых ссылках)
++        const response = await fetch(parsed.toString(), { timeout: 15000 });
+         if (!response.ok) return res.status(500).send('Failed to fetch image');
+ 
++        // 🛡 Отдаём только настоящие картинки и не больше 10 МБ
++        const contentType = response.headers.get('content-type') || '';
++        if (!/^image\//i.test(contentType)) return res.status(415).send('Not an image');
++        const contentLen = parseInt(response.headers.get('content-length') || '0', 10);
++        if (contentLen > 10 * 1024 * 1024) return res.status(413).send('Too large');
++
+         // Копируем тип контента (image/jpeg, image/png) и выплевываем буфер в браузер!
+-        res.setHeader('Content-Type', response.headers.get('content-type'));
++        res.setHeader('Content-Type', contentType);
+         response.body.pipe(res);
+     } catch (err) {
+-        res.status(500).send(err.message);
++        res.status(500).send('Failed to fetch image');
+     }
+ });
+ 
+@@ -708,7 +880,7 @@ app.get('/api/my-articles', async (req, res) => {
+         // 🔥 ФИКС #1: Забираем userId напрямую GET-параметром из адресной строки!
+         // Никаких supabase.auth.getUser(token), обходим блокировки DPI на 1000%!
+         const userId = req.query.userId;
+-        if (!userId) return res.status(401).json({ error: "Unauthorized: Missing userId parameter" });
++        if (!isUuid(userId)) return res.status(401).json({ error: "Unauthorized: Missing userId parameter" });
+ 
+         // 🚀 УСКОРЕНИЕ: готовый список личных статей кэшируем на 15 секунд —
+         // переключение вкладок профиля больше не пересобирает статистику заново.
+@@ -774,6 +946,9 @@ app.get('/api/article/:id', async (req, res) => {
+     try {
+         const { id } = req.params;
+ 
++        // 🛡 id приходит из адресной строки — пропускаем только валидные UUID
++        if (!isUuid(id)) return res.status(400).json({ error: "Некорректный id статьи" });
++
+         // 🚀 УСКОРЕНИЕ: готовая статья кэшируется на 15 секунд — её читают
+         // много раз подряд (переходы из ленты, счётчики, правки).
+         // Кэш сбрасывается при лайках и редактировании статьи.
+@@ -868,6 +1043,9 @@ app.patch('/api/posts/approve/:postId', async (req, res) => {
+     const authHeader = req.headers.authorization;
+     if (!authHeader) return res.status(401).json({ error: 'Доступ запрещен' });
+ 
++    // 🛡 пропускаем только валидные UUID
++    if (!isUuid(postId)) return res.status(400).json({ error: 'Некорректный id статьи' });
++
+     const token = authHeader.split(' ')[1];
+ 
+     try {
+@@ -905,6 +1083,9 @@ app.get('/api/comments/:postId', async (req, res) => {
+     try {
+         const { postId } = req.params;
+ 
++        // 🛡 пропускаем только валидные UUID
++        if (!isUuid(postId)) return res.status(400).json({ error: "Некорректный id статьи" });
++
+         // 🚀 УСКОРЕНИЕ: готовое дерево комментов кэшируем на 30 секунд —
+         // разворачивание нескольких карточек подряд больше не дёргает Auth API.
+         // Кэш сбрасывается при удалении/одобрении комментариев ниже.
+@@ -962,22 +1143,41 @@ app.get('/api/comments/:postId', async (req, res) => {
+ 
+ // 2. POST: Принудительный загон любого нового коммента на карантин (false)
+ app.post('/api/comments', async (req, res) => {
+-    const { postId, text, parentId } = req.body;
++    const { postId, text, parentId } = req.body || {};
+     const token = req.headers.authorization?.split(' ')[1];
+ 
+     if (!token) return res.status(401).json({ error: 'Не авторизован' });
+ 
++    // 🛡 Rate limit: 10 комментариев в минуту с одного IP
++    if (!rateLimit(`comment:${clientIp(req)}`, 10, 60 * 1000)) {
++        return res.status(429).json({ error: 'Слишком много комментариев, подождите минуту' });
++    }
++
++    // 🛡 Валидация входа: postId — UUID, текст — чистый текст без тегов
++    if (!isUuid(postId)) return res.status(400).json({ error: 'Некорректный id статьи' });
++    if (typeof text !== 'string' || !text.trim()) {
++        return res.status(400).json({ error: 'Текст комментария обязателен' });
++    }
++    const cleanText = stripAllTags(text, 2000);
++    if (!cleanText) return res.status(400).json({ error: 'Текст комментария обязателен' });
++
++    let cleanParentId = null;
++    if (parentId != null) {
++        if (!isNumericId(parentId)) return res.status(400).json({ error: 'Некорректный id родительского комментария' });
++        cleanParentId = parseInt(parentId, 10);
++    }
++
+     try {
+         const { data: { user }, error: authError } = await supabase.auth.getUser(token);
+         if (authError || !user) throw new Error('Ошибка авторизации');
+ 
+-        const username = user.user_metadata?.display_name || user.user_metadata?.name;
++        const username = sanitizeName(user.user_metadata?.display_name || user.user_metadata?.name || '') || null;
+         const { error: insertError } = await supabase.from('comments').insert([{
+             post_id: postId,
+             user_id: user.id,
+             user_name: username,
+-            content: text,
+-            parent_id: parentId ? parseInt(parentId) : null,
++            content: cleanText,
++            parent_id: cleanParentId,
+             is_approved: false // 🔥 ЖЕСТКИЙ ЗАМОК: всегда false на старте!
+         }]);
+ 
+@@ -995,6 +1195,9 @@ app.patch('/api/comments/approve/:commentId', async (req, res) => {
+ 
+     if (!token) return res.status(401).json({ error: 'Доступ запрещен' });
+ 
++    // 🛡 id комментария — строго число
++    if (!isNumericId(commentId)) return res.status(400).json({ error: 'Некорректный id комментария' });
++
+     try {
+         // Проверяем сессию в Supabase Auth
+         const { data: { user }, error: authError } = await supabase.auth.getUser(token);
+@@ -1018,6 +1221,11 @@ app.patch('/api/comments/approve/:commentId', async (req, res) => {
+ 
+         // 🚀 Комментарий одобрен — сбрасываем кэш комментов
+         cacheInvalidate('comments:');
++        // 🚀 ФИКС СТАРОЙ ДЫРЫ: счётчик commentCount живёт ещё и в ленте,
++        // и в личных лентах — после одобрения коммента они тоже меняются.
++        // Раньше эти кэши не сбрасывались, и числа в карточках зависали.
++        cacheInvalidate('posts:all');
++        cacheInvalidate('myart:');
+ 
+         res.status(200).json({ success: true, message: 'Комментарий успешно опубликован! 👍' });
+     } catch (err) {
+@@ -1056,7 +1264,14 @@ app.get('/api/admin/unapproved', async (req, res) => {
+ });
+ app.post('/api/like', async (req, res) => {
+     try {
+-        const { postId } = req.body;
++        const { postId } = req.body || {};
++        if (!isUuid(postId)) return res.status(400).json({ error: 'postId обязателен (UUID)' });
++
++        // 🛡 Rate limit: 30 лайков в минуту — хватает с запасом
++        if (!rateLimit(`like:${clientIp(req)}`, 30, 60 * 1000)) {
++            return res.status(429).json({ error: 'Слишком часто' });
++        }
++
+         const authHeader = req.headers.authorization;
+         let userId = null;
+ 
+@@ -1105,7 +1320,15 @@ app.post('/api/like', async (req, res) => {
+ // В твоем основном файле сервера (например, index.js или server.js)
+ app.post('/api/view/:postId', async (req, res) => {
+     const { postId } = req.params;
+-    
++
++    // 🛡 пропускаем только валидные UUID
++    if (!isUuid(postId)) return res.status(400).json({ error: 'Некорректный id' });
++
++    // 🛡 Rate limit: 60 регистраций просмотров в минуту
++    if (!rateLimit(`view:${clientIp(req)}`, 60, 60 * 1000)) {
++        return res.status(429).json({ error: 'Слишком часто' });
++    }
++
+     // Получаем IP пользователя (это замена navigator.userAgent на сервере)
+     const viewerIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+ 
+@@ -1135,6 +1358,9 @@ app.post('/api/view/:postId', async (req, res) => {
+ app.get('/api/view-count/:postId', async (req, res) => {
+     const { postId } = req.params;
+ 
++    // 🛡 пропускаем только валидные UUID
++    if (!isUuid(postId)) return res.status(400).json({ error: 'Некорректный id' });
++
+     try {
+         const { count, error } = await supabase
+             .from('views')
+@@ -1153,40 +1379,81 @@ app.get('/api/view-count/:postId', async (req, res) => {
+ app.post('/api/publish', async (req, res) => {
+     try {
+         const authHeader = req.headers.authorization;
+-        const { title, text, image, id } = req.body; // id передаем, если это редактирование
++        const { title, text, image, id } = req.body || {}; // id передаем, если это редактирование
+ 
+         if (!authHeader) return res.status(401).json({ error: "Нужна авторизация" });
+         const token = authHeader.split(' ')[1];
+ 
++        // 🛡 Rate limit: 12 публикаций/правок в минуту с одного IP
++        if (!rateLimit(`publish:${clientIp(req)}`, 12, 60 * 1000)) {
++            return res.status(429).json({ error: "Слишком часто. Подождите минуту" });
++        }
++
+         // 1. Проверяем пользователя
+         const { data: { user }, error: authError } = await supabase.auth.getUser(token);
+         if (authError || !user) throw new Error("Сессия истекла");
+ 
+-        const generatedName = user.user_metadata?.display_name || user.user_metadata?.name;
++        // 🛡 ВАЛИДАЦИЯ ВХОДА: заголовок и текст обязаны существовать, id
++        // (если передан) — быть валидным UUID. Мусор отсеиваем ДО базы.
++        if (typeof title !== 'string' || !title.trim()) {
++            return res.status(400).json({ error: "Заголовок обязателен" });
++        }
++        if (typeof text !== 'string' || !text.trim()) {
++            return res.status(400).json({ error: "Текст статьи обязателен" });
++        }
++        if (id && !isUuid(id)) {
++            return res.status(400).json({ error: "Некорректный id статьи" });
++        }
++
++        // 🛡 ЧИСТКА ВХОДА (защита от XSS прямо в базе):
++        //   • заголовок — ЧИСТЫЙ текст, любые теги вырезаются;
++        //   • текст — HTML из rich-редактора, вырезается только опасное
++        //     (script/iframe/on*/javascript:) — форматирование остаётся;
++        //   • картинка — только http(s)/относительный/data:image URL.
++        const cleanTitle = stripAllTags(title, 300);
++        const cleanText = sanitizeArticleHtml(text, 300000);
++        const cleanImage = sanitizeImageUrl(image);
++
++        if (!cleanTitle) return res.status(400).json({ error: "Заголовок обязателен" });
++        if (!stripAllTags(cleanText, 400000).trim()) {
++            return res.status(400).json({ error: "Текст статьи обязателен" });
++        }
++
++        const generatedName = sanitizeName(user.user_metadata?.display_name || user.user_metadata?.name || '') || null;
+         const postData = {
+-            title,
+-            text,
+-            image: image || "/img/staty/газета.png",
++            title: cleanTitle,
++            text: cleanText,
++            image: cleanImage,
+             user_id: user.id,
+             author_name: generatedName
+         };
+ 
+-        let result;
+         if (id) {
+             // --- РЕДАКТИРОВАНИЕ ---
+-            result = await supabase
++            // 🛡 ФИКС «СТАТЬЯ НЕ ОБНОВЛЯЕТСЯ»: раньше при правке ЧУЖОЙ или
++            // уже удалённой статьи update затрагивал 0 строк, но сервер
++            // всё равно отвечал success:true — фронт радостно сообщал
++            // «Обновлено!», а в базе ничего не менялось. Теперь добавили
++            // .select() и честно проверяем, что строка обновилась.
++            const { data: updatedRows, error: updError } = await supabase
+                 .from('articles')
+-                .update({ title, text, image: postData.image })
++                .update({ title: cleanTitle, text: cleanText, image: cleanImage })
+                 .eq('id', id)
+-                .eq('user_id', user.id); // Защита: редактировать может только автор
++                .eq('user_id', user.id) // Защита: редактировать может только автор
++                .select('id');
++
++            if (updError) throw updError;
++            if (!updatedRows || updatedRows.length === 0) {
++                return res.status(404).json({ error: "Статья не найдена или вам не принадлежит" });
++            }
+         } else {
+             // --- СОЗДАНИЕ ---
+-            result = await supabase.from('articles').insert([postData]);
++            const { error: insError } = await supabase.from('articles').insert([postData]);
++            if (insError) throw insError;
+         }
+ 
+-        if (result.error) throw result.error;
+-
+         // 🚀 Контент изменился — сбрасываем кэши ленты, статьи и личных лент
++        // (только ПОСЛЕ успешной записи, чтобы кэш не остался «сломанным»)
+         cacheInvalidate('posts:all');
+         if (id) cacheInvalidate(`article:${id}`);
+         cacheInvalidate('myart:');
+@@ -1217,10 +1484,19 @@ app.post('/api/auth/signup', async (req, res) => {
+             return res.status(400).json({ error: 'Email и пароль обязательны' });
+         }
+ 
++        // 🛡 Rate limit: 5 регистраций в минуту с одного IP
++        if (!rateLimit(`signup:${clientIp(req)}`, 5, 60 * 1000)) {
++            return res.status(429).json({ error: 'Слишком много попыток, подождите минуту' });
++        }
++
++        // 🛡 Никнейм — чистый текст без тегов (он потом рендерится
++        // на публичных страницах — так мы не храним XSS прямо в Auth)
++        const cleanUsername = username ? sanitizeName(username, 60) : undefined;
++
+         const options = {
+             data: {
+-                display_name: username || undefined,
+-                name: username || undefined
++                display_name: cleanUsername || undefined,
++                name: cleanUsername || undefined
+             }
+         };
+         if (emailRedirectTo) options.emailRedirectTo = emailRedirectTo;
+@@ -1237,7 +1513,7 @@ app.post('/api/auth/signup', async (req, res) => {
+         // но подстраховывает, если SQL-скрипт ещё не выполняли).
+         // 🚀 Делаем это в фоне: ответ регистрации не ждёт лишний запрос к БД.
+         if (data.user) {
+-            const uname = username || (data.user.email || email).split('@')[0] || 'Аноним';
++            const uname = cleanUsername || (data.user.email || email).split('@')[0] || 'Аноним';
+             upsertProfileRow(data.user.id, uname);
+         }
+ 
+@@ -1257,6 +1533,12 @@ app.post('/api/auth/login', async (req, res) => {
+             return res.status(400).json({ error: 'Email и пароль обязательны' });
+         }
+ 
++        // 🛡 Rate limit: 10 попыток входа в минуту с одного IP
++        // (защита от перебора паролей)
++        if (!rateLimit(`login:${clientIp(req)}`, 10, 60 * 1000)) {
++            return res.status(429).json({ error: 'Слишком много попыток входа, подождите минуту' });
++        }
++
+         const { data, error } = await supabaseAnon.auth.signInWithPassword({
+             email: email.trim(),
+             password: password
+@@ -1327,7 +1609,16 @@ app.post('/api/auth/update-user', async (req, res) => {
+     try {
+         const { data: userData, password } = req.body || {};
+         const updates = {};
+-        if (userData) updates.data = userData;      // смена имени: { display_name, name }
++        if (userData) {
++            // 🛡 Имя — чистый текст без тегов и не длиннее 60 символов:
++            // оно рендерится в лентах, комментах и на страницах аккаунтов
++            ['display_name', 'name'].forEach(key => {
++                if (typeof userData[key] === 'string') {
++                    userData[key] = sanitizeName(userData[key], 60);
++                }
++            });
++            updates.data = userData;      // смена имени: { display_name, name }
++        }
+         if (password) updates.password = password;  // смена пароля
+         if (!Object.keys(updates).length) {
+             return res.status(400).json({ error: 'Нет полей для обновления' });
+@@ -1379,7 +1670,12 @@ app.post('/api/bookmarks/toggle', async (req, res) => {
+ 
+     try {
+         const { postId } = req.body || {};
+-        if (!postId) return res.status(400).json({ error: 'postId обязателен' });
++        if (!isUuid(postId)) return res.status(400).json({ error: 'postId обязателен (UUID)' });
++
++        // 🛡 Rate limit: 60 переключений в минуту
++        if (!rateLimit(`bm:${clientIp(req)}`, 60, 60 * 1000)) {
++            return res.status(429).json({ error: 'Слишком часто' });
++        }
+ 
+         const { data: existing, error: selError } = await supabase
+             .from('bookmarks')
+@@ -1446,7 +1742,7 @@ app.get('/api/follows/check', async (req, res) => {
+ 
+     try {
+         const targetUserId = req.query.targetUserId;
+-        if (!targetUserId) return res.status(400).json({ error: 'targetUserId обязателен' });
++        if (!isUuid(targetUserId)) return res.status(400).json({ error: 'targetUserId обязателен (UUID)' });
+ 
+         const { data, error } = await supabase
+             .from('follows')
+@@ -1470,7 +1766,12 @@ app.post('/api/follows/toggle', async (req, res) => {
+ 
+     try {
+         const { targetUserId } = req.body || {};
+-        if (!targetUserId) return res.status(400).json({ error: 'targetUserId обязателен' });
++        if (!isUuid(targetUserId)) return res.status(400).json({ error: 'targetUserId обязателен (UUID)' });
++
++        // 🛡 Rate limit: 30 переключений подписки в минуту
++        if (!rateLimit(`fw:${clientIp(req)}`, 30, 60 * 1000)) {
++            return res.status(429).json({ error: 'Слишком часто' });
++        }
+ 
+         // На самого себя подписаться нельзя (повторяем constraint из SQL)
+         if (authResult.user.id === targetUserId) {
+@@ -1527,6 +1828,9 @@ app.get('/api/follows/count/:userId', async (req, res) => {
+     try {
+         const { userId } = req.params;
+ 
++        // 🛡 пропускаем только валидные UUID
++        if (!isUuid(userId)) return res.status(400).json({ error: 'Некорректный id пользователя' });
++
+         // 🚀 УСКОРЕНИЕ: счётчики кэшируем на 30 секунд — публичные страницы
+         // аккаунтов открываются без повторного пересчёта каждой цифры.
+         // Кэш сбрасывается при подписке/отписке ниже.
+@@ -1561,6 +1865,10 @@ app.get('/api/follows/count/:userId', async (req, res) => {
+ app.get('/api/profiles/:userId', async (req, res) => {
+     try {
+         const { userId } = req.params;
++
++        // 🛡 пропускаем только валидные UUID
++        if (!isUuid(userId)) return res.status(400).json({ error: 'Некорректный id пользователя' });
++
+         const { data, error } = await supabase
+             .from('profiles')
+             .select('username, created_at')
+@@ -1605,7 +1913,7 @@ app.post('/api/profiles/names', async (req, res) => {
+ app.get('/api/user-page/:userId', async (req, res) => {
+     try {
+         const { userId } = req.params;
+-        if (!userId) return res.status(400).json({ error: 'userId обязателен' });
++        if (!isUuid(userId)) return res.status(400).json({ error: 'Некорректный id пользователя' });
+ 
+         // Если пришёл токен — параллельно выясним, подписан ли этот человек
+         // на цель (гостю вернём null — фронт сам покажет кнопку «Подписаться»)
+@@ -1737,7 +2045,7 @@ app.post('/api/posts/delete', async (req, res) => {
+ 
+     try {
+         const { postId } = req.body || {};
+-        if (!postId) return res.status(400).json({ error: 'postId обязателен' });
++        if (!isUuid(postId)) return res.status(400).json({ error: 'postId обязателен (UUID)' });
+ 
+         const username = authResult.user.user_metadata?.display_name || authResult.user.user_metadata?.name;
+ 
+@@ -1758,10 +2066,12 @@ app.post('/api/posts/delete', async (req, res) => {
+         const { error: delError } = await supabase.from('articles').delete().eq('id', postId);
+         if (delError) throw delError;
+ 
+-        // 🚀 Статьи больше нет — обновляем кэши ленты, самой статьи и профиля
++        // 🚀 Статьи больше нет — обновляем кэши ленты, самой статьи, профиля
++        // и комментов этой статьи (комментарии удаляются каскадом в базе)
+         cacheInvalidate('posts:all');
+         cacheInvalidate(`article:${postId}`);
+         cacheInvalidate('myart:');
++        cacheInvalidate(`comments:${postId}`);
+ 
+         return res.json({ success: true });
+     } catch (err) {
+@@ -1779,7 +2089,7 @@ app.post('/api/comments/delete', async (req, res) => {
+ 
+     try {
+         const { commentId } = req.body || {};
+-        if (!commentId) return res.status(400).json({ error: 'commentId обязателен' });
++        if (!isNumericId(commentId)) return res.status(400).json({ error: 'commentId обязателен (число)' });
+ 
+         const username = authResult.user.user_metadata?.display_name || authResult.user.user_metadata?.name;
+ 
