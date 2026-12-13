@@ -247,6 +247,51 @@ const supabaseAdmin = createClient(
   }
 );
 
+// =========================================================================
+// 🦫 ПЕРЕНОС SUPABASE НА БЭКЕНД
+// // С этого момента фронтенд НИКОГДА не обращается к Supabase напрямую:
+// // все запросы идут на наш Render-бэкенд. Для auth-роутов (регистрация,
+// // вход, обновление токена) нужен ПУБЛИЧНЫЙ ключ — с ним Supabase
+// // присылает письмо подтверждения почты точно так же, как раньше.
+// // Лучше задать SUPABASE_ANON_KEY в переменных окружения Render;
+// // ключ ниже публичный по своей природе (publishable), раньше он
+// // и так лежал в открытом коде фронтенда.
+// =========================================================================
+const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY || 'sb_publishable_U38NKz2Gg_btgccNGzIDCA_ynTC9x7q';
+const supabaseAnon = createClient(process.env.SUPABASE_URL, SUPABASE_ANON_KEY, {
+    auth: {
+        autoRefreshToken: false,
+        persistSession: false
+    }
+});
+
+// Достаём Bearer-токен из заголовка Authorization (или null)
+function getBearerToken(req) {
+    const header = req.headers.authorization;
+    return header && header.startsWith('Bearer ') ? header.split(' ')[1] : null;
+}
+
+// Проверяем сессию по Bearer-токену и возвращаем пользователя Supabase Auth
+async function getUserFromRequest(req) {
+    const token = getBearerToken(req);
+    if (!token) return { user: null, error: { status: 401, message: 'Не авторизован' } };
+    const { data: { user }, error } = await supabase.auth.getUser(token);
+    if (error || !user) return { user: null, error: { status: 401, message: 'Сессия истекла' } };
+    return { user, error: null };
+}
+
+// Поддерживаем строку профиля пользователя в public.profiles —
+// имя на публичных страницах аккаунта всегда остаётся свежим.
+// Ошибки не критичны: сайт работает и без этой таблицы.
+async function upsertProfileRow(userId, username) {
+    try {
+        await supabase.from('profiles').upsert({
+            id: userId,
+            username: username || 'Аноним'
+        }, { onConflict: 'id' });
+    } catch (e) { /* таблицы может не быть — не страшно */ }
+}
+
 app.post('/api/check-email', async (req, res) => {
     const { email } = req.body;
     
@@ -387,6 +432,17 @@ app.post('/api/delete-user', async (req, res) => {
 
   if (!userId) {
     return res.status(400).json({ error: 'User ID is required' });
+  }
+
+  // 🔒 Безопасность: раньше роут принимал любой userId БЕЗ проверки,
+  // и удалить можно было чужой аккаунт. Теперь удалять можно ТОЛЬКО
+  // свой аккаунт — по живому Bearer-токену из заголовка Authorization.
+  const authResult = await getUserFromRequest(req);
+  if (authResult.error) {
+    return res.status(authResult.error.status).json({ error: authResult.error.message });
+  }
+  if (authResult.user.id !== userId) {
+    return res.status(403).json({ error: 'Можно удалить только свой аккаунт' });
   }
 
   try {
@@ -977,6 +1033,471 @@ app.post('/api/publish', async (req, res) => {
 
 
 
+
+
+// =========================================================================
+// 🦫 🦫 🦫 AUTH-ПРОКСИ: регистрация, вход, обновление токена, выход,
+// смена имени/пароля. Фронтенд хранит только {access_token, refresh_token,
+// expires_at, user} в localStorage и ходит за всем сюда.
+// =========================================================================
+
+// РЕГИСТРАЦИЯ (аналог supabase.auth.signUp на фронте)
+app.post('/api/auth/signup', async (req, res) => {
+    try {
+        const { email, password, username, emailRedirectTo } = req.body || {};
+        if (!email || !password) {
+            return res.status(400).json({ error: 'Email и пароль обязательны' });
+        }
+
+        const options = {
+            data: {
+                display_name: username || undefined,
+                name: username || undefined
+            }
+        };
+        if (emailRedirectTo) options.emailRedirectTo = emailRedirectTo;
+
+        const { data, error } = await supabaseAnon.auth.signUp({
+            email: email.trim(),
+            password: password,
+            options
+        });
+
+        if (error) return res.status(400).json({ error: error.message });
+
+        // Профиль создаём сразу (дублирует триггер on_auth_user_created,
+        // но подстраховывает, если SQL-скрипт ещё не выполняли)
+        if (data.user) {
+            const uname = username || (data.user.email || email).split('@')[0] || 'Аноним';
+            await upsertProfileRow(data.user.id, uname);
+        }
+
+        // Если подтверждение почты выключено в проекте — Supabase вернёт
+        // готовую сессию, и пользователь сразу окажется залогинен.
+        return res.json({ user: data.user || null, session: data.session || null });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// ВХОД (аналог supabase.auth.signInWithPassword)
+app.post('/api/auth/login', async (req, res) => {
+    try {
+        const { email, password } = req.body || {};
+        if (!email || !password) {
+            return res.status(400).json({ error: 'Email и пароль обязательны' });
+        }
+
+        const { data, error } = await supabaseAnon.auth.signInWithPassword({
+            email: email.trim(),
+            password: password
+        });
+
+        if (error) return res.status(401).json({ error: error.message });
+
+        // Обновляем свою строку профиля — раньше это делал фронт (social.js)
+        if (data.user) {
+            const uname = data.user.user_metadata?.display_name ||
+                          data.user.user_metadata?.name ||
+                          (data.user.email || '').split('@')[0] || 'Аноним';
+            await upsertProfileRow(data.user.id, uname);
+        }
+
+        return res.json({ session: data.session || null, user: data.user || null });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// ОБНОВЛЕНИЕ ПРОСРОЧЕННОГО ТОКЕНА по refresh_token
+app.post('/api/auth/refresh', async (req, res) => {
+    try {
+        const { access_token, refresh_token } = req.body || {};
+        if (!access_token || !refresh_token) {
+            return res.status(400).json({ error: 'Нужны оба токена: access_token и refresh_token' });
+        }
+
+        const { data, error } = await supabaseAnon.auth.setSession({ access_token, refresh_token });
+        if (error || !data.session) {
+            return res.status(401).json({ error: (error && error.message) || 'Сессия истекла' });
+        }
+
+        return res.json({ session: data.session, user: data.user || null });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// ВЫХОД: отзываем сессию на стороне Supabase Auth.
+// Локальное хранилище чистит сам фронтенд.
+app.post('/api/auth/logout', async (req, res) => {
+    const token = getBearerToken(req);
+    if (token) {
+        try {
+            await fetch(`${process.env.SUPABASE_URL}/auth/v1/logout`, {
+                method: 'POST',
+                headers: {
+                    'Authorization': `Bearer ${token}`,
+                    'apikey': SUPABASE_ANON_KEY
+                }
+            });
+        } catch (e) { /* даже если не отозвался — локальную сессию фронт всё равно чистит */ }
+    }
+    return res.json({ success: true });
+});
+
+// СМЕНА ИМЕНИ / ПАРОЛЯ (аналог supabase.auth.updateUser)
+app.post('/api/auth/update-user', async (req, res) => {
+    const authResult = await getUserFromRequest(req);
+    if (authResult.error) {
+        return res.status(authResult.error.status).json({ error: authResult.error.message });
+    }
+    const user = authResult.user;
+
+    try {
+        const { data: userData, password } = req.body || {};
+        const updates = {};
+        if (userData) updates.data = userData;      // смена имени: { display_name, name }
+        if (password) updates.password = password;  // смена пароля
+        if (!Object.keys(updates).length) {
+            return res.status(400).json({ error: 'Нет полей для обновления' });
+        }
+
+        const { data: updated, error: updError } = await supabaseAdmin.auth.admin.updateUserById(user.id, updates);
+        if (updError) return res.status(400).json({ error: updError.message });
+
+        // Меняем имя и в публичной таблице профилей
+        const newName = userData && (userData.display_name || userData.name);
+        if (newName) await upsertProfileRow(user.id, newName);
+
+        return res.json({ user: updated.user || user });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// =========================================================================
+// 🦫 ЗАКЛАДКИ (таблица bookmarks) — всё через бэкенд, RLS больше не нужна
+// =========================================================================
+
+// Список закладок текущего пользователя (для кнопок и вкладки профиля)
+app.get('/api/bookmarks', async (req, res) => {
+    const authResult = await getUserFromRequest(req);
+    if (authResult.error) {
+        return res.status(authResult.error.status).json({ error: authResult.error.message });
+    }
+
+    try {
+        const { data, error } = await supabase
+            .from('bookmarks')
+            .select('post_id, created_at')
+            .eq('user_id', authResult.user.id)
+            .order('created_at', { ascending: false });
+        if (error) throw error;
+        return res.json(data || []);
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// Добавить/убрать закладку (переключатель)
+app.post('/api/bookmarks/toggle', async (req, res) => {
+    const authResult = await getUserFromRequest(req);
+    if (authResult.error) {
+        return res.status(authResult.error.status).json({ error: authResult.error.message });
+    }
+
+    try {
+        const { postId } = req.body || {};
+        if (!postId) return res.status(400).json({ error: 'postId обязателен' });
+
+        const { data: existing, error: selError } = await supabase
+            .from('bookmarks')
+            .select('id')
+            .eq('user_id', authResult.user.id)
+            .eq('post_id', postId)
+            .limit(1);
+        if (selError) throw selError;
+
+        if (existing && existing.length > 0) {
+            const { error: delError } = await supabase
+                .from('bookmarks')
+                .delete()
+                .eq('user_id', authResult.user.id)
+                .eq('post_id', postId);
+            if (delError) throw delError;
+            return res.json({ bookmarked: false });
+        }
+
+        const { error: insError } = await supabase
+            .from('bookmarks')
+            .insert({ user_id: authResult.user.id, post_id: postId });
+        if (insError) throw insError;
+        return res.json({ bookmarked: true });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// =========================================================================
+// 🦫 ПОДПИСКИ (таблица follows)
+// =========================================================================
+
+// Список моих подписок (вкладка «Подписки» в профиле)
+app.get('/api/follows/list', async (req, res) => {
+    const authResult = await getUserFromRequest(req);
+    if (authResult.error) {
+        return res.status(authResult.error.status).json({ error: authResult.error.message });
+    }
+
+    try {
+        const { data, error } = await supabase
+            .from('follows')
+            .select('following_id, created_at')
+            .eq('follower_id', authResult.user.id)
+            .order('created_at', { ascending: false });
+        if (error) throw error;
+        return res.json(data || []);
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// Подписан ли я на пользователя?  GET /api/follows/check?targetUserId=...
+app.get('/api/follows/check', async (req, res) => {
+    const authResult = await getUserFromRequest(req);
+    if (authResult.error) {
+        return res.status(authResult.error.status).json({ error: authResult.error.message });
+    }
+
+    try {
+        const targetUserId = req.query.targetUserId;
+        if (!targetUserId) return res.status(400).json({ error: 'targetUserId обязателен' });
+
+        const { data, error } = await supabase
+            .from('follows')
+            .select('id')
+            .eq('follower_id', authResult.user.id)
+            .eq('following_id', targetUserId)
+            .limit(1);
+        if (error) throw error;
+        return res.json({ following: !!(data && data.length > 0) });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// Подписаться/отписаться (переключатель)
+app.post('/api/follows/toggle', async (req, res) => {
+    const authResult = await getUserFromRequest(req);
+    if (authResult.error) {
+        return res.status(authResult.error.status).json({ error: authResult.error.message });
+    }
+
+    try {
+        const { targetUserId } = req.body || {};
+        if (!targetUserId) return res.status(400).json({ error: 'targetUserId обязателен' });
+
+        // На самого себя подписаться нельзя (повторяем constraint из SQL)
+        if (authResult.user.id === targetUserId) {
+            return res.status(400).json({ error: 'Нельзя подписаться на самого себя' });
+        }
+
+        const { data: existing, error: selError } = await supabase
+            .from('follows')
+            .select('id')
+            .eq('follower_id', authResult.user.id)
+            .eq('following_id', targetUserId)
+            .limit(1);
+        if (selError) throw selError;
+
+        if (existing && existing.length > 0) {
+            const { error: delError } = await supabase
+                .from('follows')
+                .delete()
+                .eq('follower_id', authResult.user.id)
+                .eq('following_id', targetUserId);
+            if (delError) throw delError;
+            return res.json({ following: false });
+        }
+
+        const { error: insError } = await supabase
+            .from('follows')
+            .insert({ follower_id: authResult.user.id, following_id: targetUserId });
+        if (insError) throw insError;
+        return res.json({ following: true });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// Счётчики подписчиков/подписок любого пользователя (публичный)
+app.get('/api/follows/count/:userId', async (req, res) => {
+    try {
+        const { userId } = req.params;
+
+        const [resFollowers, resFollowing] = await Promise.all([
+            supabase.from('follows').select('id', { count: 'exact', head: true }).eq('following_id', userId),
+            supabase.from('follows').select('id', { count: 'exact', head: true }).eq('follower_id', userId)
+        ]);
+        if (resFollowers.error) throw resFollowers.error;
+        if (resFollowing.error) throw resFollowing.error;
+
+        return res.json({
+            followers: resFollowers.count || 0,
+            following: resFollowing.count || 0
+        });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// =========================================================================
+// 🦫 ПРОФИЛИ (таблица profiles) — публичные страницы user.html?id=...
+// =========================================================================
+
+// Профиль одного пользователя (или { profile: null }, если строки нет)
+app.get('/api/profiles/:userId', async (req, res) => {
+    try {
+        const { userId } = req.params;
+        const { data, error } = await supabase
+            .from('profiles')
+            .select('username, created_at')
+            .eq('id', userId)
+            .maybeSingle();
+        if (error) return res.status(500).json({ error: error.message });
+        if (!data) return res.json({ profile: null });
+        return res.json({ id: userId, username: data.username, created_at: data.created_at });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// Имена пользователей по списку id: { "id1": "Имя", "id2": "Имя" }
+app.post('/api/profiles/names', async (req, res) => {
+    try {
+        let { ids } = req.body || {};
+        if (!Array.isArray(ids)) ids = [];
+        ids = ids.slice(0, 200); // защита от гигантских запросов
+        if (!ids.length) return res.json({});
+
+        const { data, error } = await supabase
+            .from('profiles')
+            .select('id, username')
+            .in('id', ids);
+        if (error) throw error;
+
+        const names = {};
+        (data || []).forEach(row => { names[row.id] = row.username; });
+        return res.json(names);
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// =========================================================================
+// 🦫 МОЯ СТАТИСТИКА (шапка профиля: «Подписчиков: N · В закладках: M»)
+// =========================================================================
+app.get('/api/me/stats', async (req, res) => {
+    const authResult = await getUserFromRequest(req);
+    if (authResult.error) {
+        return res.status(authResult.error.status).json({ error: authResult.error.message });
+    }
+
+    try {
+        const me = authResult.user.id;
+        const [resFollowers, resBookmarks] = await Promise.all([
+            supabase.from('follows').select('id', { count: 'exact', head: true }).eq('following_id', me),
+            supabase.from('bookmarks').select('id', { count: 'exact', head: true }).eq('user_id', me)
+        ]);
+        if (resFollowers.error) throw resFollowers.error;
+        if (resBookmarks.error) throw resBookmarks.error;
+
+        return res.json({
+            followers: resFollowers.count || 0,
+            bookmarks: resBookmarks.count || 0
+        });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// =========================================================================
+// 🦫 УДАЛЕНИЕ СТАТЕЙ И КОММЕНТАРИЕВ (вместо прямых запросов к Supabase)
+// =========================================================================
+
+// Удалить статью: автор удаляет свою, админ kapibara — любую
+app.post('/api/posts/delete', async (req, res) => {
+    const authResult = await getUserFromRequest(req);
+    if (authResult.error) {
+        return res.status(authResult.error.status).json({ error: authResult.error.message });
+    }
+
+    try {
+        const { postId } = req.body || {};
+        if (!postId) return res.status(400).json({ error: 'postId обязателен' });
+
+        const username = authResult.user.user_metadata?.display_name || authResult.user.user_metadata?.name;
+
+        const { data: article, error: selError } = await supabase
+            .from('articles')
+            .select('id, user_id')
+            .eq('id', postId)
+            .maybeSingle();
+        if (selError) throw selError;
+        if (!article) return res.status(404).json({ error: 'Статья не найдена' });
+
+        const isOwner = article.user_id === authResult.user.id;
+        const isAdmin = username === 'kapibara';
+        if (!isOwner && !isAdmin) {
+            return res.status(403).json({ error: 'Удалять можно только свои статьи' });
+        }
+
+        const { error: delError } = await supabase.from('articles').delete().eq('id', postId);
+        if (delError) throw delError;
+
+        return res.json({ success: true });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// Удалить комментарий: автор удаляет свой, админ kapibara — любой
+// (ответы на него сотрёт каскад в базе)
+app.post('/api/comments/delete', async (req, res) => {
+    const authResult = await getUserFromRequest(req);
+    if (authResult.error) {
+        return res.status(authResult.error.status).json({ error: authResult.error.message });
+    }
+
+    try {
+        const { commentId } = req.body || {};
+        if (!commentId) return res.status(400).json({ error: 'commentId обязателен' });
+
+        const username = authResult.user.user_metadata?.display_name || authResult.user.user_metadata?.name;
+
+        const { data: comment, error: selError } = await supabase
+            .from('comments')
+            .select('id, user_id')
+            .eq('id', commentId)
+            .maybeSingle();
+        if (selError) throw selError;
+        if (!comment) return res.status(404).json({ error: 'Комментарий не найден' });
+
+        const isOwner = comment.user_id === authResult.user.id;
+        const isAdmin = username === 'kapibara';
+        if (!isOwner && !isAdmin) {
+            return res.status(403).json({ error: 'Удалять можно только свои комментарии' });
+        }
+
+        const { error: delError } = await supabase.from('comments').delete().eq('id', commentId);
+        if (delError) throw delError;
+
+        return res.json({ success: true });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
 
 
 const PORT = process.env.PORT || 10000; // Render любит 10000 или PORT
