@@ -534,6 +534,110 @@ async function upsertProfileRow(userId, username) {
     } catch (e) { /* таблицы может не быть — не страшно */ }
 }
 
+// =========================================================================
+// 🛡 СТРОГИЕ ПОСИМВОЛЬНЫЕ ПРОВЕРКИ АККАУНТОВ (регистрозависимые)
+// =========================================================================
+// Правила системы (одинаковы для регистрации, входа, смены имени и админки):
+//   • Названия аккаунтов сравниваются СТРОГО символ в символ: "kapibara",
+//     "Kapibara" и "KAPIBARA" — это ТРИ РАЗНЫХ аккаунта.
+//   • При регистрации/смене имени запрещено ТОЛЬКО точное посимвольное
+//     совпадение с существующим ником; вариант другого регистра разрешён
+//     (если есть "kapibara" — создать "Kapibara" МОЖНО).
+//   • Вход по нику ищет почту только при точном посимвольном совпадении.
+//   • Админ-права тоже строго посимвольные: если админом назначили
+//     "kapibara", то "Kapibara" админом НЕ становится.
+// =========================================================================
+
+// Единственный супер-админ: аккаунт с именем ровно "SYSTEM"
+// (посимвольно: "system", "System", "SYStem" и т.п. — НЕ супер-админы).
+const SYSTEM_ACCOUNT = 'SYSTEM';
+
+// Строгое имя пользователя из метаданных Auth (регистр сохраняется как есть)
+function getDisplayName(user) {
+    if (!user) return '';
+    const meta = user.user_metadata || {};
+    return (meta.display_name || meta.name || '').trim();
+}
+
+// Основатели-админы из переменных окружения Render (через запятую,
+// регистр важен посимвольно). По умолчанию — kapibara, чтобы после
+// деплоя текущий админ не потерял доступ, пока SYSTEM не назначит других.
+// Меняется в Render -> Environment: ADMIN_USERNAMES="kapibara,DrugoiAdmin"
+function getFounderAdmins() {
+    const raw = process.env.ADMIN_USERNAMES || 'kapibara';
+    return raw.split(',')
+        .map(s => s.trim())
+        .filter(Boolean);
+}
+
+// Таблица public.admins — список админов, назначенных через панель SYSTEM.
+// Хранится в Supabase, кэшируется на 60 секунд (сбрасывается при add/remove).
+// Столбец username — текст; сравнение всегда строгое, посимвольное.
+async function getAdminList() {
+    const cached = cacheGet('admins:all');
+    if (cached) return cached;
+
+    let rows = [];
+    try {
+        const { data, error } = await supabase
+            .from('admins')
+            .select('username, added_by, created_at')
+            .order('created_at', { ascending: false });
+        if (!error && Array.isArray(data)) rows = data;
+        else if (error) console.warn('Таблица admins недоступна:', error.message);
+    } catch (e) {
+        console.warn('Таблица admins недоступна (выполни supabase-setup.sql):', e.message);
+    }
+
+    const result = { rows };
+    cacheSet('admins:all', result, 60 * 1000);
+    return result;
+}
+
+// ГЛАВНАЯ АДМИН-ПРОВЕРКА: имя сверяется со всеми списками строго
+// посимвольно (JavaScript === чувствителен к регистру каждой буквы).
+// SYSTEM — всегда админ (это супер-админ), фаундеры и таблица — остальные.
+async function isAdminUsername(username) {
+    if (typeof username !== 'string' || !username) return false;
+    if (username === SYSTEM_ACCOUNT) return true;
+    if (getFounderAdmins().some(name => name === username)) return true;
+    const { rows } = await getAdminList();
+    return rows.some(row => row.username === username);
+}
+
+// Супер-админ — только аккаунт с именем ровно "SYSTEM", посимвольно
+async function isSystemUsername(username) {
+    return typeof username === 'string' && username === SYSTEM_ACCOUNT;
+}
+
+// Сессия + строго посимвольный статус админа одним вызовом.
+// Возвращает { user, error, admin, system, username }.
+async function getAdminFromRequest(req) {
+    const authResult = await getUserFromRequest(req);
+    if (authResult.error) {
+        return { user: null, error: authResult.error, admin: false, system: false, username: '' };
+    }
+    const username = getDisplayName(authResult.user);
+    const admin = await isAdminUsername(username);
+    const system = await isSystemUsername(username);
+    return { user: authResult.user, error: null, admin, system, username };
+}
+
+// Проверка уникальности ника ПРИ РЕГИСТРАЦИИ и СМЕНЕ ИМЕНИ:
+// пробегаем всех пользователей Auth и ищем ТОЧНОЕ посимвольное
+// совпадение имени. Вариант другого регистра ("Kapibara" при наличии
+// "kapibara") разрешён — возвращаем false.
+async function usernameTakenExact(cleanUsername) {
+    if (!cleanUsername) return false;
+    let page = 1;
+    while (true) {
+        const { users } = await listUsersCached(page, 100);
+        if (!users || users.length === 0) return false;
+        if (users.some(u => getDisplayName(u) === cleanUsername)) return true;
+        page++;
+    }
+}
+
 app.post('/api/check-email', async (req, res) => {
     const { email } = req.body;
     
@@ -570,13 +674,19 @@ app.post('/api/check-email', async (req, res) => {
 });
 
 // 🔥 СУВЕРЕННЫЙ СТРОГИЙ РОУТ ПРОВЕРКИ НИКНЕЙМА С УЧЕТОМ РЕГИСТРА БУКВ
+// Отвечает ТОЛЬКО на точное посимвольное совпадение: если есть "kapibara",
+// то "Kapibara" — свободен и создавать его МОЖНО, а вот второй "kapibara"
+// символ в символ — нельзя.
 app.post('/api/check-username', async (req, res) => {
     try {
         const { username } = req.body;
         if (!username) return res.status(400).json({ error: "Username is required" });
 
         // Отрезаем только случайные пробелы по краям, РЕГИСТР БУКВ ОСТАВЛЯЕМ ОРИГИНАЛЬНЫМ!
-        const cleanUsername = username.trim(); 
+        const cleanUsername = username.trim();
+        if (!cleanUsername) {
+            return res.status(400).json({ error: "Никнейм не может состоять из одних пробелов" });
+        }
  
         let page = 1;
         let hasMoreUsers = true;
@@ -620,12 +730,17 @@ app.post('/api/check-username', async (req, res) => {
 });
 
 
+// ВХОД ПО НИКУ: почта возвращается ТОЛЬКО при точном посимвольном
+// совпадении имени — "Kapibara" не войдёт в аккаунт "kapibara".
 app.post('/api/get-email-by-username', async (req, res) => {
     try {
         const { username } = req.body;
         if (!username) return res.status(400).json({ error: "Username is required" });
 
         const cleanUsername = username.trim();
+        if (!cleanUsername) {
+            return res.status(400).json({ error: "Никнейм не может состоять из одних пробелов" });
+        }
 
         let page = 1;
         let hasMoreUsers = true;
@@ -1004,25 +1119,21 @@ app.get('/api/article/:id', async (req, res) => {
 // 🔥 🔥 🔥 НОВЫЕ АДМИНСКИЕ РОУТЫ СТАТЕЙ (ТО, ЧЕГО НЕ ХВАТАЛО ДЛЯ СВЯЗКИ С ФРОНТОМ)
 // =========================================================================
 
-// 4. GET: Просмотр очереди НЕОДОБРЕННЫХ СТАТЕЙ (ДОСТУП СТРОГО ДЛЯ KAPIBARA)
+// 4. GET: Просмотр очереди НЕОДОБРЕННЫХ СТАТЕЙ
+// 🛡 Доступ: супер-админ SYSTEM + фаундеры (env) + админы из таблицы admins.
+// Проверка имени строго посимвольная: "Kapibara" ≠ "kapibara".
 app.get('/api/admin/unapproved-posts', async (req, res) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader) return res.status(401).json({ error: 'Доступ запрещен' });
+    const adminResult = await getAdminFromRequest(req);
+    if (adminResult.error) {
+        return res.status(adminResult.error.status).json({ error: adminResult.error.message });
+    }
 
-    const token = authHeader.split(' ')[1]; // Извлекаем чистый токен Bearer
+    // 🛡 ЖЕСТКИЙ ФАЙРВОЛ: имя сверено с админ-списками символ в символ
+    if (!adminResult.admin) {
+        return res.status(403).json({ error: 'У вас нет прав на просмотр очереди постов! 🛑' });
+    }
 
     try {
-        // Декодируем сессию через токен в Supabase Auth
-        const { data: { user }, error: authError } = await supabase.auth.getUser(token);
-        if (authError || !user) throw new Error('Ошибка авторизации');
-
-        const username = user.user_metadata?.display_name || user.user_metadata?.name;
-
-        // ЖЕСТКИЙ ФАЙРВОЛ: Отбиваем атаку любого, кто косит под Капибару!
-        if (username !== 'kapibara') {
-            return res.status(403).json({ error: 'У вас нет прав на просмотр очереди постов! 🛑' });
-        }
-
         // Вытаскиваем из таблицы articles строки, у которых флаг равен false
         const { data, error } = await supabase
             .from('articles')
@@ -1037,27 +1148,24 @@ app.get('/api/admin/unapproved-posts', async (req, res) => {
     }
 });
 
-// 5. PATCH: Одобрение статьи по её ID (ДОСТУП СТРОГО ДЛЯ KAPIBARA)
+// 5. PATCH: Одобрение статьи по её ID
 app.patch('/api/posts/approve/:postId', async (req, res) => {
     const { postId } = req.params;
-    const authHeader = req.headers.authorization;
-    if (!authHeader) return res.status(401).json({ error: 'Доступ запрещен' });
 
     // 🛡 пропускаем только валидные UUID
     if (!isUuid(postId)) return res.status(400).json({ error: 'Некорректный id статьи' });
 
-    const token = authHeader.split(' ')[1];
+    const adminResult = await getAdminFromRequest(req);
+    if (adminResult.error) {
+        return res.status(adminResult.error.status).json({ error: adminResult.error.message });
+    }
+
+    // 🛡 ЖЕСТКИЙ ФАЙРВОЛ: строго посимвольная проверка админ-имени
+    if (!adminResult.admin) {
+        return res.status(403).json({ error: 'Вы не админ! 🛑' });
+    }
 
     try {
-        const { data: { user }, error: authError } = await supabase.auth.getUser(token);
-        if (authError || !user) throw new Error('Ошибка авторизации');
-
-        const username = user.user_metadata?.display_name || user.user_metadata?.name;
-
-        if (username !== 'kapibara') {
-            return res.status(403).json({ error: 'Вы не админ kapibara! 🛑' });
-        }
-
         // Обновляем флаг на true в таблице articles
         const { error: updateError } = await supabase
             .from('articles')
@@ -1188,29 +1296,25 @@ app.post('/api/comments', async (req, res) => {
     }
 });
 
-// 3. 🔥 РОУТ PATCH: Одобрение комментария (СТРОГО ДЛЯ АККАУНТА KAPIBARA)
+// 3. 🔥 РОУТ PATCH: Одобрение комментария
+// 🛡 Доступ: SYSTEM + фаундеры + админы из таблицы admins, строго посимвольно
 app.patch('/api/comments/approve/:commentId', async (req, res) => {
     const { commentId } = req.params;
-    const token = req.headers.authorization?.split(' ')[1];
-
-    if (!token) return res.status(401).json({ error: 'Доступ запрещен' });
 
     // 🛡 id комментария — строго число
     if (!isNumericId(commentId)) return res.status(400).json({ error: 'Некорректный id комментария' });
 
+    const adminResult = await getAdminFromRequest(req);
+    if (adminResult.error) {
+        return res.status(adminResult.error.status).json({ error: adminResult.error.message });
+    }
+
+    // 🦫 ЖЕСТКИЙ КИБЕР-ЩИТ: имя сверено с админ-списками символ в символ
+    if (!adminResult.admin) {
+        return res.status(403).json({ error: 'Доступ заблокирован: Вы не админ! 🛑' });
+    }
+
     try {
-        // Проверяем сессию в Supabase Auth
-        const { data: { user }, error: authError } = await supabase.auth.getUser(token);
-        if (authError || !user) throw new Error('Ошибка авторизации');
-
-        // Вырезаем юзернейм из почты в точности как в твоем POST-роуте
-        const username = user.user_metadata?.display_name || user.user_metadata?.name;
-
-        // 🦫 ЖЕСТКИЙ КИБЕР-ЩИТ: Проверяем, что вошел именно kapibara!
-        if (username !== 'kapibara') {
-            return res.status(403).json({ error: 'Доступ заблокирован: Вы не админ kapibara! 🛑' });
-        }
-
         // Обновляем флаг на true в Supabase
         const { error: updateError } = await supabase
             .from('comments')
@@ -1233,23 +1337,20 @@ app.patch('/api/comments/approve/:commentId', async (req, res) => {
     }
 });
 
-// 4. 🔥 GET РОУТ: Просмотр очереди модерации (СТРОГО ДЛЯ АККАУНТА KAPIBARA)
+// 4. 🔥 GET РОУТ: Просмотр очереди модерации
+// 🛡 Доступ: SYSTEM + фаундеры + админы из таблицы admins, строго посимвольно
 app.get('/api/admin/unapproved', async (req, res) => {
-    const token = req.headers.authorization?.split(' ')[1];
+    const adminResult = await getAdminFromRequest(req);
+    if (adminResult.error) {
+        return res.status(adminResult.error.status).json({ error: adminResult.error.message });
+    }
 
-    if (!token) return res.status(401).json({ error: 'Доступ запрещен' });
+    // 🦫 Бьем по рукам любого левого чела, который ломится в карантин
+    if (!adminResult.admin) {
+        return res.status(403).json({ error: 'У вас нет прав на просмотр очереди модерации! 🛑' });
+    }
 
     try {
-        const { data: { user }, error: authError } = await supabase.auth.getUser(token);
-        if (authError || !user) throw new Error('Ошибка авторизации');
-
-        const username = user.user_metadata?.display_name || user.user_metadata?.name;
-
-        // 🦫 Бьем по рукам любого левого чела, который ломится в карантин
-        if (username !== 'kapibara') {
-            return res.status(403).json({ error: 'У вас нет прав на просмотр очереди модерации! 🛑' });
-        }
-
         const { data, error } = await supabase
             .from('comments')
             .select('*')
@@ -1260,6 +1361,186 @@ app.get('/api/admin/unapproved', async (req, res) => {
         res.json(data || []);
     } catch (err) {
         res.status(500).json({ error: err.message });
+    }
+});
+
+// =========================================================================
+// 🛡 ПАНЕЛЬ ДОСТУПА К АДМИНИСТРАТОРАМ — ДЛЯ СУПЕР-АДМИНА SYSTEM
+// =========================================================================
+// Только аккаунт с именем ровно "SYSTEM" (посимвольно: "system" и "System"
+// не пройдут) может назначать и снимать админов. Назначенные админы получают
+// доступ к панели модерации постов и комментариев (роуты выше), но НЕ к
+// этой панели управления. Все сравнения имён — строго посимвольные.
+// =========================================================================
+
+// Проверка сессии + строго посимвольная проверка супер-админа SYSTEM
+async function requireSystem(req, res) {
+    const adminResult = await getAdminFromRequest(req);
+    if (adminResult.error) {
+        res.status(adminResult.error.status).json({ error: adminResult.error.message });
+        return null;
+    }
+    if (!adminResult.system) {
+        // Для всех, кто не SYSTEM (включая обычных админов) — глухая стена
+        res.status(403).json({ error: 'Панель управления админами доступна только аккаунту SYSTEM 🛑' });
+        return null;
+    }
+    return adminResult;
+}
+
+// Кто я для админ-панели: { admin, system } — фронт по этому ответу
+// решает, показывать ли «Диспетчер» и блок управления админами.
+app.get('/api/admin/check', async (req, res) => {
+    const adminResult = await getAdminFromRequest(req);
+    if (adminResult.error) {
+        return res.status(adminResult.error.status).json({ error: adminResult.error.message });
+    }
+    return res.json({ admin: adminResult.admin, system: adminResult.system });
+});
+
+// Список всех админов: фаундеры (env) + назначенные через панель
+app.get('/api/admin/managers', async (req, res) => {
+    const sys = await requireSystem(req, res);
+    if (!sys) return;
+
+    try {
+        const { rows } = await getAdminList();
+        // Фаундеров читаем заново (env может измениться без перезапуска —
+        // на Render процесс один, но аккуратность не помешает)
+        return res.json({
+            founders: getFounderAdmins(),
+            admins: rows.map(r => ({
+                username: r.username,
+                added_by: r.added_by || 'SYSTEM',
+                created_at: r.created_at
+            }))
+        });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// Назначить админа: имя хранится и сравнивается СТРОГО посимвольно
+app.post('/api/admin/managers/add', async (req, res) => {
+    const sys = await requireSystem(req, res);
+    if (!sys) return;
+
+    try {
+        const { username } = req.body || {};
+        if (typeof username !== 'string' || !username.trim()) {
+            return res.status(400).json({ error: 'Никнейм аккаунта обязателен' });
+        }
+
+        // Чистый текст, как при регистрации: без тегов, до 60 символов.
+        // РЕГИСТР КАЖДОЙ БУКВЫ СОХРАНЯЕМ КАК ЕСТЬ — админ будет допускаться
+        // только при точном посимвольном совпадении.
+        const cleanName = sanitizeName(username, 60);
+        if (!cleanName) {
+            return res.status(400).json({ error: 'Никнейм не может состоять из одних пробелов' });
+        }
+        if (cleanName === SYSTEM_ACCOUNT) {
+            return res.status(400).json({ error: 'SYSTEM — супер-админ, он уже имеет полный доступ' });
+        }
+
+        // Уже есть в таблице с точным совпадением? Второй раз не добавляем
+        const { rows } = await getAdminList();
+        if (rows.some(r => r.username === cleanName)) {
+            return res.status(409).json({ error: `❌ Аккаунт "${cleanName}" уже назначен админом` });
+        }
+        // Фаундер из env — тоже уже админ
+        if (getFounderAdmins().some(n => n === cleanName)) {
+            return res.status(409).json({ error: `❌ Аккаунт "${cleanName}" уже админ (основатель из настроек сервера)` });
+        }
+
+        // Существует ли вообще аккаунт с таким именем символ в символ?
+        // Если нет — добавлять бессмысленно: он никогда не пройдёт проверку.
+        const accountMissing = !(await usernameTakenExact(cleanName));
+        if (accountMissing) {
+            return res.status(404).json({
+                error: `❌ Аккаунт "${cleanName}" не найден. Проверь написание: регистр каждой буквы важен (Kapibara ≠ kapibara)`
+            });
+        }
+
+        const { error: insError } = await supabase
+            .from('admins')
+            .insert([{ username: cleanName, added_by: SYSTEM_ACCOUNT }]);
+
+        if (insError) {
+            // Понятное сообщение, если SQL-миграцию ещё не запускали
+            if (/relation .*admins.* does not exist/i.test(insError.message || '')) {
+                return res.status(500).json({
+                    error: 'Таблица admins ещё не создана — выполни обновлённый supabase-setup.sql в SQL-редакторе Supabase'
+                });
+            }
+            throw insError;
+        }
+
+        // 🚀 Список админов изменился — кэш обязан сброситься немедленно,
+        // иначе новый админ до минуты не попадал бы в панель модерации.
+        cacheInvalidate('admins:all');
+
+        return res.json({
+            success: true,
+            message: `✅ Аккаунт "${cleanName}" назначен админом (доступ строго посимвольно)`
+        });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// Снять админа: удаление ТОЛЬКО при точном посимвольном совпадении имени
+// (.eq в Postgres сравнивает текст с учётом регистра каждой буквы)
+app.post('/api/admin/managers/remove', async (req, res) => {
+    const sys = await requireSystem(req, res);
+    if (!sys) return;
+
+    try {
+        const { username } = req.body || {};
+        if (typeof username !== 'string' || !username.trim()) {
+            return res.status(400).json({ error: 'Никнейм аккаунта обязателен' });
+        }
+
+        const cleanName = sanitizeName(username, 60);
+        if (!cleanName) {
+            return res.status(400).json({ error: 'Никнейм не может состоять из одних пробелов' });
+        }
+        if (cleanName === SYSTEM_ACCOUNT) {
+            return res.status(400).json({ error: 'Снять права с SYSTEM невозможно' });
+        }
+        if (getFounderAdmins().some(n => n === cleanName)) {
+            return res.status(400).json({ error: '❌ Основателя-админа нельзя снять из панели — он задан в настройках сервера (ADMIN_USERNAMES)' });
+        }
+
+        const { data: removed, error: delError } = await supabase
+            .from('admins')
+            .delete()
+            .eq('username', cleanName)
+            .select('username');
+
+        if (delError) {
+            if (/relation .*admins.* does not exist/i.test(delError.message || '')) {
+                return res.status(500).json({
+                    error: 'Таблица admins ещё не создана — выполни обновлённый supabase-setup.sql в SQL-редакторе Supabase'
+                });
+            }
+            throw delError;
+        }
+
+        cacheInvalidate('admins:all');
+
+        if (!removed || removed.length === 0) {
+            // Ничего не удалилось — значит имя не совпало символ в символ
+            return res.status(404).json({
+                error: `❌ Админ "${cleanName}" не найден в списке. Регистр букв важен: "Kapibara" ≠ "kapibara"`
+            });
+        }
+
+        return res.json({
+            success: true,
+            message: `✅ Аккаунт "${cleanName}" больше не админ`
+        });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
     }
 });
 app.post('/api/like', async (req, res) => {
@@ -1493,6 +1774,20 @@ app.post('/api/auth/signup', async (req, res) => {
         // на публичных страницах — так мы не храним XSS прямо в Auth)
         const cleanUsername = username ? sanitizeName(username, 60) : undefined;
 
+        // 🛡 СТРОГИЙ ПОСИМВОЛЬНЫЙ КОНТРОЛЬ УНИКАЛЬНОСТИ НИКА НА САМОМ СЕРВЕРЕ.
+        // Фронтендовая предпроверка /api/check-username — лишь удобство UI:
+        // мимо неё можно пройти прямым POST-ом или в гонке двух вкладок.
+        // Здесь отклоняем ТОЛЬКО точное совпадение символ в символ —
+        // если в базе есть "kapibara", то "Kapibara" создать МОЖНО.
+        if (cleanUsername) {
+            const taken = await usernameTakenExact(cleanUsername);
+            if (taken) {
+                return res.status(409).json({
+                    error: `❌ Никнейм "${cleanUsername}" уже занят — имя совпало символ в символ (регистр букв учтён)`
+                });
+            }
+        }
+
         const options = {
             data: {
                 display_name: cleanUsername || undefined,
@@ -1508,6 +1803,10 @@ app.post('/api/auth/signup', async (req, res) => {
         });
 
         if (error) return res.status(400).json({ error: error.message });
+
+        // 🚀 Новый аккаунт создан — сбрасываем кэш списка пользователей,
+        // чтобы ближайшие посимвольные проверки ника сразу видели его.
+        cacheInvalidate('users:');
 
         // Профиль создаём сразу (дублирует триггер on_auth_user_created,
         // но подстраховывает, если SQL-скрипт ещё не выполняли).
@@ -1609,6 +1908,7 @@ app.post('/api/auth/update-user', async (req, res) => {
     try {
         const { data: userData, password } = req.body || {};
         const updates = {};
+        let newName = null;
         if (userData) {
             // 🛡 Имя — чистый текст без тегов и не длиннее 60 символов:
             // оно рендерится в лентах, комментах и на страницах аккаунтов
@@ -1618,6 +1918,21 @@ app.post('/api/auth/update-user', async (req, res) => {
                 }
             });
             updates.data = userData;      // смена имени: { display_name, name }
+
+            // 🛡 СТРОГАЯ ПОСИМВОЛЬНАЯ ПРОВЕРКА НОВОГО ИМЕНИ.
+            // Менять имя можно на любой вариант регистра (это разрешено),
+            // но ТОЧНОЕ посимвольное совпадение с чужим ником — отказ.
+            // Своё текущее имя не считается занятым (это no-op).
+            newName = (typeof userData.display_name === 'string' && userData.display_name) ||
+                      (typeof userData.name === 'string' && userData.name) || null;
+            if (newName && newName !== getDisplayName(user)) {
+                const taken = await usernameTakenExact(newName);
+                if (taken) {
+                    return res.status(409).json({
+                        error: `❌ Никнейм "${newName}" уже занят — имя совпало символ в символ (регистр букв учтён)`
+                    });
+                }
+            }
         }
         if (password) updates.password = password;  // смена пароля
         if (!Object.keys(updates).length) {
@@ -1628,8 +1943,16 @@ app.post('/api/auth/update-user', async (req, res) => {
         if (updError) return res.status(400).json({ error: updError.message });
 
         // Меняем имя и в публичной таблице профилей
-        const newName = userData && (userData.display_name || userData.name);
         if (newName) await upsertProfileRow(user.id, newName);
+
+        // 🚀 Имя обновлено — сбрасываем кэш списка пользователей (его читают
+        // посимвольные проверки ника/входа) и кэш токенов (в нём сидит старый
+        // user-объект со старым display_name — админ-проверки обязаны
+        // сразу видеть новое имя символ в символ).
+        if (newName && newName !== getDisplayName(user)) {
+            cacheInvalidate('users:');
+            cacheInvalidate('token:');
+        }
 
         return res.json({ user: updated.user || user });
     } catch (err) {
@@ -2036,18 +2359,17 @@ app.get('/api/me/stats', async (req, res) => {
 // 🦫 УДАЛЕНИЕ СТАТЕЙ И КОММЕНТАРИЕВ (вместо прямых запросов к Supabase)
 // =========================================================================
 
-// Удалить статью: автор удаляет свою, админ kapibara — любую
+// Удалить статью: автор удаляет свою, админ (SYSTEM/фаундер/назначенный —
+// строго посимвольно) — любую
 app.post('/api/posts/delete', async (req, res) => {
-    const authResult = await getUserFromRequest(req);
-    if (authResult.error) {
-        return res.status(authResult.error.status).json({ error: authResult.error.message });
+    const adminResult = await getAdminFromRequest(req);
+    if (adminResult.error) {
+        return res.status(adminResult.error.status).json({ error: adminResult.error.message });
     }
 
     try {
         const { postId } = req.body || {};
         if (!isUuid(postId)) return res.status(400).json({ error: 'postId обязателен (UUID)' });
-
-        const username = authResult.user.user_metadata?.display_name || authResult.user.user_metadata?.name;
 
         const { data: article, error: selError } = await supabase
             .from('articles')
@@ -2057,9 +2379,8 @@ app.post('/api/posts/delete', async (req, res) => {
         if (selError) throw selError;
         if (!article) return res.status(404).json({ error: 'Статья не найдена' });
 
-        const isOwner = article.user_id === authResult.user.id;
-        const isAdmin = username === 'kapibara';
-        if (!isOwner && !isAdmin) {
+        const isOwner = article.user_id === adminResult.user.id;
+        if (!isOwner && !adminResult.admin) {
             return res.status(403).json({ error: 'Удалять можно только свои статьи' });
         }
 
@@ -2079,19 +2400,18 @@ app.post('/api/posts/delete', async (req, res) => {
     }
 });
 
-// Удалить комментарий: автор удаляет свой, админ kapibara — любой
+// Удалить комментарий: автор удаляет свой, админ (SYSTEM/фаундер/
+// назначенный — строго посимвольно) — любой
 // (ответы на него сотрёт каскад в базе)
 app.post('/api/comments/delete', async (req, res) => {
-    const authResult = await getUserFromRequest(req);
-    if (authResult.error) {
-        return res.status(authResult.error.status).json({ error: authResult.error.message });
+    const adminResult = await getAdminFromRequest(req);
+    if (adminResult.error) {
+        return res.status(adminResult.error.status).json({ error: adminResult.error.message });
     }
 
     try {
         const { commentId } = req.body || {};
         if (!isNumericId(commentId)) return res.status(400).json({ error: 'commentId обязателен (число)' });
-
-        const username = authResult.user.user_metadata?.display_name || authResult.user.user_metadata?.name;
 
         const { data: comment, error: selError } = await supabase
             .from('comments')
@@ -2101,9 +2421,8 @@ app.post('/api/comments/delete', async (req, res) => {
         if (selError) throw selError;
         if (!comment) return res.status(404).json({ error: 'Комментарий не найден' });
 
-        const isOwner = comment.user_id === authResult.user.id;
-        const isAdmin = username === 'kapibara';
-        if (!isOwner && !isAdmin) {
+        const isOwner = comment.user_id === adminResult.user.id;
+        if (!isOwner && !adminResult.admin) {
             return res.status(403).json({ error: 'Удалять можно только свои комментарии' });
         }
 
