@@ -186,6 +186,80 @@ function sanitizeName(value, maxLen = 60) {
 }
 
 
+// =========================================================================
+// 🗂 КАТЕГОРИИ ПОСТОВ (ручной выбор при создании + автовыбор движка)
+// =========================================================================
+// Фронтенд даёт автору выбрать категорию пилюлями; если он оставил «Авто»,
+// движок классифицирует текст сам и присылает готовое значение. Сервер
+// принимает ТОЛЬКО эти категории (или null = без категории, «Инфо»):
+// защита от того, чтобы в базу записали произвольный ярлык.
+const ALLOWED_CATEGORIES = ['Еда', 'Интернет', 'Искусство', 'Природа', 'Спорт', 'Технологии'];
+
+// Проверка категории: строгое сравнение со списком (никаких «похоже на»)
+function normalizeCategory(value) {
+    if (typeof value !== 'string') return null;
+    const v = value.trim();
+    return ALLOWED_CATEGORIES.includes(v) ? v : null;
+}
+
+// =========================================================================
+// 👥 СООБЩЕСТВА (разделы «как на Пикабу»)
+// =========================================================================
+// slug — латинский адрес сообщества (community.html?slug=...). Имена у
+// пользователей русские, поэтому translitSlug превращает «Капибар-Клуб»
+// в «kapibar-klub». Цифры, дефис и латиница остаются, остальное — мимо.
+const SLUG_RE = /^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$/;
+
+function translitSlug(text) {
+    const map = {
+        'а': 'a', 'б': 'b', 'в': 'v', 'г': 'g', 'д': 'd', 'е': 'e', 'ё': 'e',
+        'ж': 'zh', 'з': 'z', 'и': 'i', 'й': 'y', 'к': 'k', 'л': 'l', 'м': 'm',
+        'н': 'n', 'о': 'o', 'п': 'p', 'р': 'r', 'с': 's', 'т': 't', 'у': 'u',
+        'ф': 'f', 'х': 'h', 'ц': 'c', 'ч': 'ch', 'ш': 'sh', 'щ': 'sch',
+        'ъ': '', 'ы': 'y', 'ь': '', 'э': 'e', 'ю': 'yu', 'я': 'ya'
+    };
+    return String(text || '')
+        .toLowerCase()
+        .split('')
+        .map(ch => (map[ch] !== undefined ? map[ch] : ch))
+        .join('')
+        .replace(/[^a-z0-9-]+/g, '-')
+        .replace(/-{2,}/g, '-')
+        .replace(/^-+|-+$/g, '');
+}
+
+// Проверка «живого» сообщества (для публикации в него).
+// Если таблиц ещё нет (SQL-миграция не выполнена) — считаем, что
+// сообществ нет вообще, и публикация уйдёт «без сообщества».
+async function communitySlugExists(slug) {
+    if (typeof slug !== 'string' || !SLUG_RE.test(slug)) return false;
+    try {
+        const { data, error } = await supabase
+            .from('communities')
+            .select('slug')
+            .eq('slug', slug)
+            .limit(1);
+        if (error) return false; // таблицы нет / базы нет — сообщества выключены
+        return !!(data && data.length);
+    } catch (e) {
+        return false;
+    }
+}
+
+// True, если ошибка Supabase означает «колонки category/community_slug ещё
+// не добавлены» (SQL-миграция не выполнена). Тогда публикуем без них —
+// сайт продолжает работать, а движок-классификатор фронтенда всё равно
+// определит категорию на лету.
+function isMissingColumnError(error) {
+    if (!error) return false;
+    const code = String(error.code || '');
+    const msg = String(error.message || '');
+    return code === 'PGRST204' || code === '42703' ||
+        (msg.includes('column') && (msg.includes('does not exist') || msg.includes('не существует'))) ||
+        msg.includes('Could not find the column');
+}
+
+
 // 2. Ответ для главной страницы
 app.get('/', (req, res) => {
     res.json({ message: "Бэкенд Про-Инфо работает!" });
@@ -949,6 +1023,20 @@ app.get('/api/posts', async (req, res) => {
         const allComments = resComments.data || [];
         const allUsersList = resUsers.users || [];
 
+        // 👥 Имена сообществ для карточек: slug → название. Список маленький,
+        // кэшируем на 5 минут; если таблиц ещё нет — чип просто не появится
+        let communityNames = {};
+        const commCache = cacheGet('communities:names');
+        if (commCache) {
+            communityNames = commCache;
+        } else {
+            const { data: commRows } = await supabase.from('communities').select('slug, name');
+            if (commRows && commRows.length) {
+                commRows.forEach(c => { communityNames[c.slug] = c.name; });
+            }
+            cacheSet('communities:names', communityNames, 5 * 60 * 1000);
+        }
+
         const processedData = articles.map(post => {
             const authorAccount = allUsersList.find(u => u.id === post.user_id);
             
@@ -965,6 +1053,8 @@ app.get('/api/posts', async (req, res) => {
             return {
                 ...post,
                 author_name: beautifulName,
+                // Человекочитаемое имя сообщества для чипа на карточке
+                community_name: post.community_slug ? (communityNames[post.community_slug] || null) : null,
                 // Безопасный подсчет длин массивов
                 real_likes: allLikes.filter(l => l.post_id === post.id).length,
                 viewCount: allViews.filter(v => v.post_id === post.id).length,
@@ -1080,10 +1170,39 @@ app.get('/api/article/:id', async (req, res) => {
 
         if (artRes.error) throw artRes.error;
 
-        // 🔥 КИБЕР-ЗАМОК: Если статья скрыта (is_approved === false), выдаем ошибку 404!
-        // (Примечание: Сюда можно дописать условие, чтобы админ kapibara всё равно мог её видеть)
+        // 🔥 КИБЕР-ЗАМОК: Если статья скрыта (is_approved === false), выдаем
+        // ошибку 404 всем, КРОМЕ её автора — только он может открыть её на
+        // странице редактирования (edit.html) и в превью статьи.
         if (artRes.data && artRes.data.is_approved === false) {
-            return res.status(404).json({ error: "Статья находится на проверке модератора!" });
+            let isAuthorPreview = false;
+            try {
+                const token = getBearerToken(req);
+                if (token) {
+                    const { data: { user: requester } } = await supabase.auth.getUser(token);
+                    if (requester && requester.id === artRes.data.user_id) {
+                        isAuthorPreview = true;
+                    }
+                }
+            } catch (e) { /* нет сессии — значит точно не автор */ }
+
+            if (!isAuthorPreview) {
+                return res.status(404).json({ error: "Статья находится на проверке модератора!" });
+            }
+
+            // Автору отдаём без кэша: неодобренный черновик не должен
+            // «утекать» следующему гостю из общего кэша на 15 секунд
+            const draftPayload = {
+                ...artRes.data,
+                real_likes: likesRes.count || 0,
+                view_count: viewsRes.count || 0
+            };
+            let draftAuthor = "Аноним";
+            const draftAcc = await getUserByIdCached(artRes.data.user_id);
+            if (draftAcc) {
+                draftAuthor = draftAcc.user_metadata?.display_name || draftAcc.user_metadata?.name || draftAcc.email.split('@')[0];
+            }
+            draftPayload.author_name = draftAuthor;
+            return res.json(draftPayload);
         }
 
         // 🔥 КВАНТОВЫЙ ШЛЮЗ СИНИОРА: Стучимся в Authentication -> Users через мастер-клиент supabaseAdmin!
@@ -1660,7 +1779,7 @@ app.get('/api/view-count/:postId', async (req, res) => {
 app.post('/api/publish', async (req, res) => {
     try {
         const authHeader = req.headers.authorization;
-        const { title, text, image, id } = req.body || {}; // id передаем, если это редактирование
+        const { title, text, image, id, category, community_slug } = req.body || {}; // id — редактирование; category/community_slug — ручной выбор автора
 
         if (!authHeader) return res.status(401).json({ error: "Нужна авторизация" });
         const token = authHeader.split(' ')[1];
@@ -1701,36 +1820,81 @@ app.post('/api/publish', async (req, res) => {
         }
 
         const generatedName = sanitizeName(user.user_metadata?.display_name || user.user_metadata?.name || '') || null;
+
+        // 🗂 КАТЕГОРИЯ: принимаем только список разрешённых (или null = «Инфо»,
+        // движок фронта определит её сам при показе). Произвольные ярлыки — мимо.
+        const cleanCategory = normalizeCategory(category);
+
+        // 👥 СООБЩЕСТВО: публикация уйдёт в него, только если оно реально
+        // существует. Кривой slug молча превращается в «без сообщества» —
+        // автор не должен застревать с ошибкой на ровном месте.
+        let cleanCommunity = null;
+        if (community_slug) {
+            const slugOk = await communitySlugExists(community_slug);
+            if (slugOk) cleanCommunity = community_slug.trim().toLowerCase();
+        }
+
         const postData = {
             title: cleanTitle,
             text: cleanText,
             image: cleanImage,
             user_id: user.id,
-            author_name: generatedName
+            author_name: generatedName,
+            category: cleanCategory,
+            community_slug: cleanCommunity
         };
 
         if (id) {
             // --- РЕДАКТИРОВАНИЕ ---
-            // 🛡 ФИКС «СТАТЬЯ НЕ ОБНОВЛЯЕТСЯ»: раньше при правке ЧУЖОЙ или
-            // уже удалённой статьи update затрагивал 0 строк, но сервер
-            // всё равно отвечал success:true — фронт радостно сообщал
-            // «Обновлено!», а в базе ничего не менялось. Теперь добавили
-            // .select() и честно проверяем, что строка обновилась.
+            // 🗂 При правке категория тоже меняется: автор мог осознанно
+            // перенести пост в другой раздел. null = «Авто» (снимает выбор).
             const { data: updatedRows, error: updError } = await supabase
                 .from('articles')
-                .update({ title: cleanTitle, text: cleanText, image: cleanImage })
+                .update({
+                    title: cleanTitle,
+                    text: cleanText,
+                    image: cleanImage,
+                    category: cleanCategory,
+                    community_slug: cleanCommunity
+                })
                 .eq('id', id)
                 .eq('user_id', user.id) // Защита: редактировать может только автор
                 .select('id');
 
-            if (updError) throw updError;
-            if (!updatedRows || updatedRows.length === 0) {
-                return res.status(404).json({ error: "Статья не найдена или вам не принадлежит" });
+            // 🗂 SQL-миграция ещё не выполнена (колонок нет) — сохраняем
+            // без категории и сообщества, чтобы правка не блокировалась
+            if (updError && isMissingColumnError(updError)) {
+                const { data: updatedRows2, error: updError2 } = await supabase
+                    .from('articles')
+                    .update({ title: cleanTitle, text: cleanText, image: cleanImage })
+                    .eq('id', id)
+                    .eq('user_id', user.id)
+                    .select('id');
+                if (updError2) throw updError2;
+                if (!updatedRows2 || updatedRows2.length === 0) {
+                    return res.status(404).json({ error: "Статья не найдена или вам не принадлежит" });
+                }
+            } else {
+                if (updError) throw updError;
+                if (!updatedRows || updatedRows.length === 0) {
+                    return res.status(404).json({ error: "Статья не найдена или вам не принадлежит" });
+                }
             }
         } else {
             // --- СОЗДАНИЕ ---
             const { error: insError } = await supabase.from('articles').insert([postData]);
-            if (insError) throw insError;
+
+            // 🗂 Колонок category/community_slug ещё нет — вставляем
+            // классический набор полей (миграцию можно выполнить позже)
+            if (insError && isMissingColumnError(insError)) {
+                const legacy = { ...postData };
+                delete legacy.category;
+                delete legacy.community_slug;
+                const { error: insError2 } = await supabase.from('articles').insert([legacy]);
+                if (insError2) throw insError2;
+            } else if (insError) {
+                throw insError;
+            }
         }
 
         // 🚀 Контент изменился — сбрасываем кэши ленты, статьи и личных лент
@@ -1749,6 +1913,281 @@ app.post('/api/publish', async (req, res) => {
 
 
 
+
+
+// =========================================================================
+// 👥 👥 👥 СООБЩЕСТВА — разделы «как на Пикабу»
+// Данные живут в Supabase (communities + community_members, см. шаг 6
+// в supabase-setup.sql фронтенда). Пока SQL-миграция не выполнена,
+// все роуты отвечают «пустым» результатом вместо 500 — сайт работает.
+// =========================================================================
+
+// Таблицы сообществ ещё не созданы?
+function isMissingTableError(error) {
+    if (!error) return false;
+    const code = String(error.code || '');
+    const msg = String(error.message || '');
+    return code === '42P01' || code === 'PGRST205' || code === 'PGRST204' ||
+        /relation .* does not exist|schema cache|Could not find the table/i.test(msg);
+}
+
+// Список всех сообществ с числом участников и постов.
+// 🚀 Кэш 60 секунд: блок в сайдбаре главной дёргает роут при каждом
+// заходе — пусть считает один раз, а не по десять раз в минуту.
+app.get('/api/communities', async (req, res) => {
+    try {
+        const cached = cacheGet('communities:all');
+        if (cached) return res.json(cached);
+
+        const [resCommunities, resMembers, resArticles] = await Promise.all([
+            supabase.from('communities').select('*').order('created_at', { ascending: true }),
+            supabase.from('community_members').select('slug'),
+            supabase.from('articles').select('community_slug').eq('is_approved', true)
+        ]);
+
+        if (resCommunities.error) {
+            if (isMissingTableError(resCommunities.error)) {
+                return res.json([]); // миграция не выполнена — сообществ «нет»
+            }
+            throw resCommunities.error;
+        }
+
+        const members = resMembers.data || [];
+        const articles = resArticles.data || [];
+
+        const list = (resCommunities.data || []).map(c => ({
+            ...c,
+            members: members.filter(m => m.slug === c.slug).length,
+            posts: articles.filter(a => a.community_slug === c.slug).length
+        }));
+
+        // Самые живые — сверху (как лента сообществ у Пикабу)
+        list.sort((a, b) => (b.members - a.members) || (b.posts - a.posts));
+
+        cacheSet('communities:all', list, 60 * 1000);
+        res.json(list);
+    } catch (err) {
+        console.error("Ошибка списка сообществ:", err.message);
+        res.json([]); // каталог — не критичная страница: пусто вместо ошибки
+    }
+});
+
+// Создать сообщество (только для авторизованных).
+// Имя 3-40 символов, описание до 300. Slug генерируем транслитом
+// и гарантируем уникальность: «Капибар-Клуб» → kapibar-klub, при
+// занятости → kapibar-klub-2, -3...
+app.post('/api/communities', async (req, res) => {
+    try {
+        const { user, error: authErr } = await getUserFromRequest(req);
+        if (authErr || !user) return res.status(401).json({ error: "Нужна авторизация" });
+
+        // 🛡 Спам-щит: не больше 3 сообществ в 10 минут с одного IP
+        if (!rateLimit(`comm-create:${clientIp(req)}`, 3, 10 * 60 * 1000)) {
+            return res.status(429).json({ error: "Слишком часто. Попробуйте позже" });
+        }
+
+        const cleanName = stripAllTags(req.body?.name, 40).trim();
+        const cleanDesc = stripAllTags(req.body?.description, 300).trim();
+        if (cleanName.length < 3) {
+            return res.status(400).json({ error: "Название: минимум 3 символа" });
+        }
+
+        // Базовый slug: транслит названия; если не осилил транслит (сплошные
+        // эмодзи?) — предлагаем латиницу из счётчика
+        let base = translitSlug(cleanName).slice(0, 30);
+        if (!SLUG_RE.test(base)) base = 'community';
+
+        // Ищем свободный slug (обычно сходу)
+        const { data: existing, error: exErr } = await supabase
+            .from('communities')
+            .select('slug')
+            .like('slug', `${base}%`);
+        if (exErr) {
+            if (isMissingTableError(exErr)) {
+                return res.status(503).json({ error: "Сообщества ещё не включены: выполните новый шаг supabase-setup.sql" });
+            }
+            throw exErr;
+        }
+
+        let slug = base;
+        if (existing && existing.some(c => c.slug === slug)) {
+            for (let n = 2; n <= 60; n++) {
+                if (!existing.some(c => c.slug === `${base}-${n}`)) {
+                    slug = `${base}-${n}`;
+                    break;
+                }
+            }
+        }
+
+        const founderName = sanitizeName(user.user_metadata?.display_name || user.user_metadata?.name || '') || null;
+
+        // Создаём сообщество
+        const { data: created, error: insErr } = await supabase
+            .from('communities')
+            .insert([{ slug, name: cleanName, description: cleanDesc, owner_id: user.id, owner_name: founderName }])
+            .select('*');
+        if (insErr) throw insErr;
+
+        // Создатель сразу участник (иначе странный «владелец без участия»)
+        try {
+            await supabase.from('community_members')
+                .insert([{ slug, user_id: user.id }]);
+        } catch (e) { /* участие не критично */ }
+
+        cacheInvalidate('communities:');
+
+        res.json({ success: true, community: created ? created[0] : { slug, name: cleanName, description: cleanDesc } });
+    } catch (err) {
+        res.status(400).json({ error: err.message });
+    }
+});
+
+// Информация об одном сообществе (+ число участников и постов)
+app.get('/api/communities/slug/:slug', async (req, res) => {
+    try {
+        const slug = String(req.params.slug || '').toLowerCase();
+        if (!SLUG_RE.test(slug)) return res.status(400).json({ error: "Некорректный адрес сообщества" });
+
+        const cached = cacheGet(`community:${slug}`);
+        if (cached) return res.json(cached);
+
+        const [resC, resM, resP] = await Promise.all([
+            supabase.from('communities').select('*').eq('slug', slug).limit(1),
+            supabase.from('community_members').select('user_id').eq('slug', slug),
+            supabase.from('articles').select('id').eq('community_slug', slug).eq('is_approved', true)
+        ]);
+
+        if (resC.error) {
+            if (isMissingTableError(resC.error)) return res.status(404).json({ error: "Сообщество не найдено" });
+            throw resC.error;
+        }
+        if (!resC.data || !resC.data.length) {
+            return res.status(404).json({ error: "Сообщество не найдено" });
+        }
+
+        const info = {
+            ...resC.data[0],
+            members: (resM.data || []).length,
+            posts: (resP.data || []).length
+        };
+        cacheSet(`community:${slug}`, info, 30 * 1000);
+        res.json(info);
+    } catch (err) {
+        res.status(400).json({ error: err.message });
+    }
+});
+
+// Вступить/выйти (toggle) — как кнопка «Подписаться» у Пикабу
+app.post('/api/communities/join', async (req, res) => {
+    try {
+        const { user, error: authErr } = await getUserFromRequest(req);
+        if (authErr || !user) return res.status(401).json({ error: "Нужна авторизация" });
+
+        const slug = String(req.body?.slug || '').toLowerCase();
+        if (!SLUG_RE.test(slug)) return res.status(400).json({ error: "Некорректный адрес сообщества" });
+
+        // Сообщество должно существовать
+        const exists = await communitySlugExists(slug);
+        if (!exists) return res.status(404).json({ error: "Сообщество не найдено" });
+
+        // Уже участник? → выходим; нет? → вступаем
+        const { data: mine, error: selErr } = await supabase
+            .from('community_members')
+            .select('slug')
+            .eq('slug', slug)
+            .eq('user_id', user.id)
+            .limit(1);
+        if (selErr) throw selErr;
+
+        if (mine && mine.length) {
+            const { error: delErr } = await supabase
+                .from('community_members')
+                .delete()
+                .eq('slug', slug)
+                .eq('user_id', user.id);
+            if (delErr) throw delErr;
+            cacheInvalidate('communities:');
+            cacheInvalidate(`community:${slug}`);
+            cacheInvalidate(`comm-mine:${user.id}`);
+            return res.json({ joined: false });
+        }
+
+        const { error: insErr } = await supabase
+            .from('community_members')
+            .insert([{ slug, user_id: user.id }]);
+        if (insErr) throw insErr;
+
+        cacheInvalidate('communities:');
+        cacheInvalidate(`community:${slug}`);
+        cacheInvalidate(`comm-mine:${user.id}`);
+        res.json({ joined: true });
+    } catch (err) {
+        res.status(400).json({ error: err.message });
+    }
+});
+
+// Проверка участия (для кнопки на странице сообщества)
+app.get('/api/communities/member', async (req, res) => {
+    try {
+        const slug = String(req.query.slug || '').toLowerCase();
+        const userId = req.query.userId;
+        if (!SLUG_RE.test(slug) || !isUuid(userId)) {
+            return res.json({ joined: false });
+        }
+        const { data, error } = await supabase
+            .from('community_members')
+            .select('slug')
+            .eq('slug', slug)
+            .eq('user_id', userId)
+            .limit(1);
+        if (error) return res.json({ joined: false }); // таблиц нет — не участник
+        res.json({ joined: !!(data && data.length) });
+    } catch (err) {
+        res.json({ joined: false });
+    }
+});
+
+// Мои сообщества — нужны редактору поста (селект «опубликовать в…»)
+app.get('/api/communities/mine', async (req, res) => {
+    try {
+        const userId = req.query.userId;
+        if (!isUuid(userId)) return res.json({ communities: [] });
+
+        const cached = cacheGet(`comm-mine:${userId}`);
+        if (cached) return res.json(cached);
+
+        // Шаг 1: slug'и, в которых состоит пользователь
+        const { data: memberRows, error } = await supabase
+            .from('community_members')
+            .select('slug')
+            .eq('user_id', userId);
+        if (error) return res.json({ communities: [] });
+
+        const slugs = (memberRows || []).map(r => r.slug).filter(Boolean);
+        if (!slugs.length) {
+            const empty = { communities: [] };
+            cacheSet(`comm-mine:${userId}`, empty, 60 * 1000);
+            return res.json(empty);
+        }
+
+        // Шаг 2: названия этих сообществ (без FK-embedded: slug — текст)
+        const { data: commRows, error: commErr } = await supabase
+            .from('communities')
+            .select('slug, name')
+            .in('slug', slugs);
+        if (commErr) return res.json({ communities: [] });
+
+        const nameBySlug = {};
+        (commRows || []).forEach(c => { nameBySlug[c.slug] = c.name || c.slug; });
+
+        const rows = slugs.map(s => ({ slug: s, name: nameBySlug[s] || s }));
+        const payload = { communities: rows };
+        cacheSet(`comm-mine:${userId}`, payload, 60 * 1000);
+        res.json(payload);
+    } catch (err) {
+        res.json({ communities: [] });
+    }
+});
 
 
 // =========================================================================
