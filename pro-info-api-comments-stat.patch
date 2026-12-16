@@ -1,0 +1,31 @@
+diff --git a/app.js b/app.js
+index 6de6b46..61d2ff7 100644
+--- a/app.js
++++ b/app.js
+@@ -2839,16 +2839,23 @@ app.get('/api/me/stats', async (req, res) => {
+         const cachedStats = cacheGet(statsCacheKey);
+         if (cachedStats) return res.json(cachedStats);
+ 
+-        const [resFollowers, resBookmarks] = await Promise.all([
++        // 💬 Счётчик собственных комментариев пользователя: раньше карточка
++        // профиля показывала «Комменты: 0» у всех, кто пишет под чужими
++        // постами, — считались только комменты ПОД его постами.
++        // Теперь считаем по таблице comments (user_id = я) параллельно
++        // с подписчиками и закладками.
++        const [resFollowers, resBookmarks, resMyComments] = await Promise.all([
+             supabase.from('follows').select('id', { count: 'exact', head: true }).eq('following_id', me),
+-            supabase.from('bookmarks').select('id', { count: 'exact', head: true }).eq('user_id', me)
++            supabase.from('bookmarks').select('id', { count: 'exact', head: true }).eq('user_id', me),
++            supabase.from('comments').select('id', { count: 'exact', head: true }).eq('user_id', me)
+         ]);
+         if (resFollowers.error) throw resFollowers.error;
+         if (resBookmarks.error) throw resBookmarks.error;
+ 
+         const statsPayload = {
+             followers: resFollowers.count || 0,
+-            bookmarks: resBookmarks.count || 0
++            bookmarks: resBookmarks.count || 0,
++            comments_written: resMyComments.count || 0
+         };
+         cacheSet(statsCacheKey, statsPayload, 30 * 1000);
+ 
