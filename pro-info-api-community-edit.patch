@@ -1,0 +1,74 @@
+diff --git a/app.js b/app.js
+index 3f9a3ce..6de6b46 100644
+--- a/app.js
++++ b/app.js
+@@ -2078,6 +2078,69 @@ app.get('/api/communities/slug/:slug', async (req, res) => {
+     }
+ });
+ 
++// ✏️ ИЗМЕНИТЬ СООБЩЕСТВО (название/описание): владелец или админ
++// (SYSTEM/фаундер/назначенный — строго посимвольно, как везде).
++// Адрес (slug) менять нельзя — на него уже ссылаются посты и участники.
++app.patch('/api/communities/slug/:slug', async (req, res) => {
++    const adminResult = await getAdminFromRequest(req);
++    if (adminResult.error) {
++        return res.status(adminResult.error.status).json({ error: adminResult.error.message });
++    }
++
++    try {
++        const slug = String(req.params.slug || '').toLowerCase();
++        if (!SLUG_RE.test(slug)) return res.status(400).json({ error: "Некорректный адрес сообщества" });
++
++        // 🛡 Спам-щит: не больше 10 правок в 10 минут с одного IP
++        if (!rateLimit(`comm-edit:${clientIp(req)}`, 10, 10 * 60 * 1000)) {
++            return res.status(429).json({ error: "Слишком часто. Попробуйте позже" });
++        }
++
++        const { data: comm, error: selErr } = await supabase
++            .from('communities')
++            .select('*')
++            .eq('slug', slug)
++            .maybeSingle();
++        if (selErr) {
++            if (isMissingTableError(selErr)) return res.status(404).json({ error: "Сообщество не найдено" });
++            throw selErr;
++        }
++        if (!comm) return res.status(404).json({ error: "Сообщество не найдено" });
++
++        const isOwner = comm.owner_id === adminResult.user.id;
++        if (!isOwner && !adminResult.admin) {
++            return res.status(403).json({ error: "Изменять сообщество может только его владелец или админ" });
++        }
++
++        const cleanName = stripAllTags(req.body?.name, 40).trim();
++        const cleanDesc = stripAllTags(req.body?.description, 300).trim();
++        if (cleanName.length < 3) {
++            return res.status(400).json({ error: "Название: минимум 3 символа" });
++        }
++
++        const { data: updated, error: updErr } = await supabase
++            .from('communities')
++            .update({ name: cleanName, description: cleanDesc })
++            .eq('slug', slug)
++            .select('*');
++        if (updErr) throw updErr;
++
++        // 🚀 Имя сообщества вшито в ответы ленты, каталога и шапки —
++        // сбрасываем все зависимые кэши, чтобы нигде не висело старое
++        cacheInvalidate('communities:');
++        cacheInvalidate(`community:${slug}`);
++        cacheInvalidate('posts:all');
++        cacheInvalidate('myart:');
++
++        res.json({
++            success: true,
++            community: (updated && updated[0]) || { slug, name: cleanName, description: cleanDesc }
++        });
++    } catch (err) {
++        res.status(400).json({ error: err.message });
++    }
++});
++
+ // Вступить/выйти (toggle) — как кнопка «Подписаться» у Пикабу
+ app.post('/api/communities/join', async (req, res) => {
+     try {
